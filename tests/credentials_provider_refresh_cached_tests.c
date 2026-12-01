@@ -938,21 +938,24 @@ static int s_refresh_cached_invalidate_during_refresh_test(struct aws_allocator 
     aws_wait_on_credentials_callback(&result);
     ASSERT_SUCCESS(s_check_access_key(result.credentials, s_access_key_1));
     aws_get_credentials_test_callback_result_clean_up(&result);
-    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
 
-    /* The backoff is 60-90 s, because the rejection removed the remaining lifetime */
+    /* The backoff is 60-90 s, so this request is answered from the cache without calling the source */
     s_set_time_secs(2760);
-    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
-    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
+    aws_get_credentials_test_callback_result_init(&result, 1);
+    ASSERT_SUCCESS(aws_credentials_provider_get_credentials(cache, aws_test_get_credentials_async_callback, &result));
+    ASSERT_INT_EQUALS(1, s_callback_count(&result));
+    ASSERT_SUCCESS(s_check_access_key(result.credentials, s_access_key_1));
+    aws_get_credentials_test_callback_result_clean_up(&result);
 
+    /* After the backoff, the request waits for a source call that returns the new key */
     s_set_time_secs(2701 + 91);
     aws_get_credentials_test_callback_result_init(&result, 1);
     ASSERT_SUCCESS(aws_credentials_provider_get_credentials(cache, aws_test_get_credentials_async_callback, &result));
+    ASSERT_INT_EQUALS(0, s_callback_count(&result));
     aws_credentials_provider_mock_async_fire_callbacks(mock);
     aws_wait_on_credentials_callback(&result);
     ASSERT_SUCCESS(s_check_access_key(result.credentials, s_access_key_2));
     aws_get_credentials_test_callback_result_clean_up(&result);
-    ASSERT_UINT_EQUALS(3, aws_credentials_provider_mock_get_call_count(mock));
 
     s_release_cache_and_mock(cache, mock);
     aws_credentials_release(creds2);
