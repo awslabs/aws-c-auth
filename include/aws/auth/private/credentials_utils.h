@@ -183,6 +183,12 @@ AWS_AUTH_API
 bool aws_credentials_provider_is_non_recoverable_error(int error_code);
 
 /*
+ * Returns true for an expired SSO token while the cached credentials are still valid, which makes it recoverable.
+ */
+AWS_AUTH_API
+bool aws_credentials_provider_is_recoverable_sso_token_expired(int error_code, bool cached_credentials_valid);
+
+/*
  * Refresh cache for a refreshable source. Used by aws_credentials_provider_new_cached.
  */
 AWS_AUTH_API

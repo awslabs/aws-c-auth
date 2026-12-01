@@ -60,7 +60,7 @@ struct aws_credentials_provider_refresh_cached {
     int cached_error_code;
     uint64_t cached_error_expires_ns;
 
-    /* Set by invalidate, cleared when new credentials are cached */
+    /* Set by invalidate, also while a refresh is in flight; cleared when new credentials are cached */
     bool invalidated;
 
     bool refresh_in_flight;
@@ -173,6 +173,11 @@ static void s_apply_refresh_backoff(
 
     struct aws_credentials_provider_refresh_cached *impl = provider->impl;
 
+    /* A rejection recorded during the refresh applies now, so the backoff is the one for no remaining lifetime */
+    if (impl->invalidated && impl->expiration_ns > system_now_ns) {
+        impl->expiration_ns = system_now_ns;
+    }
+
     uint64_t backoff_ns = s_refresh_backoff_ns(impl, system_now_ns);
     impl->next_refresh_allowed_ns = aws_add_u64_saturating(now_ns, backoff_ns);
 
@@ -235,11 +240,9 @@ static void s_on_credential_source_result(struct aws_credentials *credentials, i
     impl->refresh_in_flight = false;
 
     if (credentials != NULL) {
-        bool cached_new_credentials = false;
         if (impl->cached_credentials == NULL) {
             /* Initial fetch: cache the credentials even if they are already expired */
             s_cache_credentials(provider, credentials, system_now_ns);
-            cached_new_credentials = true;
         } else if (aws_sub_u64_saturating(s_get_expiration_ns(credentials), system_now_ns) == 0) {
             s_apply_refresh_backoff(
                 provider, "the credential source returned expired credentials", system_now_ns, now_ns);
@@ -248,32 +251,15 @@ static void s_on_credential_source_result(struct aws_credentials *credentials, i
                 provider, "the credential source returned the rejected credentials", system_now_ns, now_ns);
         } else {
             s_cache_credentials(provider, credentials, system_now_ns);
-            cached_new_credentials = true;
-        }
-
-        /* Credentials already inside their refresh window would make every request refresh again, so wait one
-         * backoff first, ending no later than the mandatory window. Credentials already in the mandatory window or
-         * expired get no wait, so the next request takes the mandatory refresh */
-        if (cached_new_credentials && !s_mandatory_refresh_needed(impl, system_now_ns) &&
-            s_refresh_needed(impl, system_now_ns)) {
-            uint64_t mandatory_window_ns =
-                aws_timestamp_convert(REFRESH_MANDATORY_WINDOW_SECS, AWS_TIMESTAMP_SECS, AWS_TIMESTAMP_NANOS, NULL);
-            uint64_t until_mandatory_ns =
-                aws_sub_u64_saturating(aws_sub_u64_saturating(impl->expiration_ns, system_now_ns), mandatory_window_ns);
-            uint64_t backoff_ns = aws_min_u64(s_refresh_backoff_ns(impl, system_now_ns), until_mandatory_ns);
-            impl->next_refresh_allowed_ns = aws_add_u64_saturating(now_ns, backoff_ns);
-            AWS_LOGF_INFO(
-                AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-                "(id=%p) Credential source returned credentials already inside their refresh window; the next "
-                "refresh is attempted after %" PRIu64 " seconds.",
-                (void *)provider,
-                aws_timestamp_convert(backoff_ns, AWS_TIMESTAMP_NANOS, AWS_TIMESTAMP_SECS, NULL));
         }
 
         result_credentials = impl->cached_credentials;
         aws_credentials_acquire(result_credentials);
 
-    } else if (aws_credentials_provider_is_non_recoverable_error(error_code)) {
+    } else if (
+        aws_credentials_provider_is_non_recoverable_error(error_code) &&
+        !aws_credentials_provider_is_recoverable_sso_token_expired(
+            error_code, impl->cached_credentials != NULL && impl->expiration_ns > system_now_ns)) {
         /* No backoff: the error is returned even if the cached credentials are still valid */
         s_cache_non_recoverable_error(provider, error_code, now_ns);
         result_error_code = error_code;
@@ -404,31 +390,44 @@ static int s_refresh_cached_invalidate(
 
     uint64_t system_now_ns = 0;
     impl->system_clock_fn(&system_now_ns);
+    uint64_t now_ns = 0;
+    impl->high_res_clock_fn(&now_ns);
 
     aws_mutex_lock(&impl->lock);
 
-    /* A refresh in flight will replace the credentials anyway */
-    if (impl->refresh_in_flight || impl->cached_credentials == NULL) {
+    /* A rejection of credentials the cache no longer holds is stale and ignored */
+    if (impl->cached_credentials == NULL || !s_has_same_access_key_id(impl->cached_credentials, rejected_credentials)) {
         aws_mutex_unlock(&impl->lock);
-        return AWS_OP_SUCCESS;
-    }
-
-    if (s_has_same_access_key_id(impl->cached_credentials, rejected_credentials)) {
-        /* The backoff and the cached credentials are kept; the next request takes the mandatory path */
-        impl->expiration_ns = system_now_ns;
-        impl->invalidated = true;
-        AWS_LOGF_INFO(
-            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-            "(id=%p) Refresh cached credentials provider invalidated credentials rejected by a service",
-            (void *)provider);
-    } else {
         AWS_LOGF_DEBUG(
             AWS_LS_AUTH_CREDENTIALS_PROVIDER,
             "(id=%p) Refresh cached credentials provider ignored invalidate for credentials it no longer holds",
             (void *)provider);
+        return AWS_OP_SUCCESS;
+    }
+
+    /* Recorded even while a refresh is in flight, so a refresh that returns the rejected key fails */
+    impl->invalidated = true;
+
+    /* A refresh in flight applies the rejection when it completes */
+    if (!impl->refresh_in_flight) {
+        /* The cached credentials are kept; the next request takes the mandatory path */
+        impl->expiration_ns = system_now_ns;
+
+        /* A long backoff is cut to the 60-90 s used for credentials with no remaining lifetime */
+        uint64_t limit_ns = aws_add_u64_saturating(
+            now_ns,
+            aws_timestamp_convert(REFRESH_BACKOFF_UPPER_FLOOR_SECS, AWS_TIMESTAMP_SECS, AWS_TIMESTAMP_NANOS, NULL));
+        if (impl->next_refresh_allowed_ns > limit_ns) {
+            impl->next_refresh_allowed_ns = aws_add_u64_saturating(now_ns, s_refresh_backoff_ns(impl, system_now_ns));
+        }
     }
 
     aws_mutex_unlock(&impl->lock);
+
+    AWS_LOGF_INFO(
+        AWS_LS_AUTH_CREDENTIALS_PROVIDER,
+        "(id=%p) Refresh cached credentials provider invalidated credentials rejected by a service",
+        (void *)provider);
 
     return AWS_OP_SUCCESS;
 }

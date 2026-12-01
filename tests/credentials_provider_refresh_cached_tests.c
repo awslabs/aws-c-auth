@@ -445,7 +445,7 @@ static int s_refresh_cached_expired_on_refresh_test(struct aws_allocator *alloca
 }
 AWS_TEST_CASE(refresh_cached_expired_on_refresh_test, s_refresh_cached_expired_on_refresh_test);
 
-/* Initial credentials already inside their refresh window are not refreshed again until one backoff has passed */
+/* Initial credentials already inside their refresh window are refreshed on the next request */
 static int s_refresh_cached_short_initial_credentials_test(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
     aws_auth_library_init(allocator);
@@ -460,12 +460,8 @@ static int s_refresh_cached_short_initial_credentials_test(struct aws_allocator 
 
     ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
 
-    /* Backoff is 60-120 s with 240 s left */
+    /* 230 s left is inside the 5 min advisory window, and a success sets no backoff */
     s_set_time_secs(10);
-    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
-    ASSERT_UINT_EQUALS(1, aws_credentials_provider_mock_get_call_count(mock));
-
-    s_set_time_secs(121);
     ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_2));
     ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
 
@@ -477,7 +473,7 @@ static int s_refresh_cached_short_initial_credentials_test(struct aws_allocator 
 }
 AWS_TEST_CASE(refresh_cached_short_initial_credentials_test, s_refresh_cached_short_initial_credentials_test);
 
-/* A refresh that returns credentials already inside their refresh window waits one backoff before the next */
+/* A refresh that returns credentials already inside their refresh window is followed by another on the next request */
 static int s_refresh_cached_short_refreshed_credentials_test(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
     aws_auth_library_init(allocator);
@@ -502,12 +498,8 @@ static int s_refresh_cached_short_refreshed_credentials_test(struct aws_allocato
     ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_2));
     ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
 
-    /* Backoff is 60-120 s with 240 s left */
+    /* The new credentials are already inside their window and a success sets no backoff */
     s_set_time_secs(710);
-    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_2));
-    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
-
-    s_set_time_secs(821);
     ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_3));
     ASSERT_UINT_EQUALS(3, aws_credentials_provider_mock_get_call_count(mock));
 
@@ -546,38 +538,6 @@ static int s_refresh_cached_mandatory_initial_credentials_test(struct aws_alloca
     return AWS_OP_SUCCESS;
 }
 AWS_TEST_CASE(refresh_cached_mandatory_initial_credentials_test, s_refresh_cached_mandatory_initial_credentials_test);
-
-/* The wait for short credentials ends when they enter the mandatory window */
-static int s_refresh_cached_short_credentials_wait_capped_test(struct aws_allocator *allocator, void *ctx) {
-    (void)ctx;
-    aws_auth_library_init(allocator);
-    s_shutdown_init();
-    s_set_time_secs(0);
-
-    struct aws_credentials *short_creds = s_new_credentials(allocator, s_access_key_1, 100);
-    struct aws_credentials *creds2 = s_new_credentials(allocator, s_access_key_2, 3600);
-    struct get_credentials_mock_result results[] = {{.credentials = short_creds}, {.credentials = creds2}};
-    struct aws_credentials_provider *mock = aws_credentials_provider_new_mock(allocator, results, 2, NULL);
-    struct aws_credentials_provider *cache = s_new_refresh_cache(allocator, mock, true);
-
-    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
-
-    /* Backoff is 60-90 s, capped at the 40 s until the mandatory window */
-    s_set_time_secs(39);
-    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
-    ASSERT_UINT_EQUALS(1, aws_credentials_provider_mock_get_call_count(mock));
-
-    s_set_time_secs(41);
-    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_2));
-    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
-
-    s_release_cache_and_mock(cache, mock);
-    aws_credentials_release(creds2);
-    aws_credentials_release(short_creds);
-    aws_auth_library_clean_up();
-    return AWS_OP_SUCCESS;
-}
-AWS_TEST_CASE(refresh_cached_short_credentials_wait_capped_test, s_refresh_cached_short_credentials_wait_capped_test);
 
 /* A non-recoverable error on refresh is returned at once with no backoff, and cached for 1-5 s */
 static int s_refresh_cached_non_recoverable_on_refresh_test(struct aws_allocator *allocator, void *ctx) {
@@ -618,6 +578,100 @@ static int s_refresh_cached_non_recoverable_on_refresh_test(struct aws_allocator
     return AWS_OP_SUCCESS;
 }
 AWS_TEST_CASE(refresh_cached_non_recoverable_on_refresh_test, s_refresh_cached_non_recoverable_on_refresh_test);
+
+/* An expired SSO token while the cached credentials are valid keeps them and backs off */
+static int s_refresh_cached_sso_token_expired_credentials_valid_test(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    aws_auth_library_init(allocator);
+    s_shutdown_init();
+    s_set_time_secs(0);
+
+    struct aws_credentials *creds1 = s_new_credentials(allocator, s_access_key_1, 3600);
+    struct aws_credentials *creds2 = s_new_credentials(allocator, s_access_key_2, 7200);
+    struct get_credentials_mock_result results[] = {
+        {.credentials = creds1},
+        {.error_code = AWS_AUTH_SSO_TOKEN_EXPIRED},
+        {.credentials = creds2},
+    };
+    struct aws_credentials_provider *mock = aws_credentials_provider_new_mock(allocator, results, 3, NULL);
+    struct aws_credentials_provider *cache = s_new_refresh_cache(allocator, mock, true);
+
+    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
+
+    s_set_time_secs(2701);
+    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
+    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
+
+    s_set_time_secs(2702);
+    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
+    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
+
+    /* Past the backoff upper bound of 449.5 s */
+    s_set_time_secs(2701 + 450);
+    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_2));
+    ASSERT_UINT_EQUALS(3, aws_credentials_provider_mock_get_call_count(mock));
+
+    s_release_cache_and_mock(cache, mock);
+    aws_credentials_release(creds2);
+    aws_credentials_release(creds1);
+    aws_auth_library_clean_up();
+    return AWS_OP_SUCCESS;
+}
+AWS_TEST_CASE(
+    refresh_cached_sso_token_expired_credentials_valid_test,
+    s_refresh_cached_sso_token_expired_credentials_valid_test);
+
+/* An expired SSO token after the cached credentials expired is returned as an error */
+static int s_refresh_cached_sso_token_expired_credentials_expired_test(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    aws_auth_library_init(allocator);
+    s_shutdown_init();
+    s_set_time_secs(0);
+
+    struct aws_credentials *creds1 = s_new_credentials(allocator, s_access_key_1, 3600);
+    struct get_credentials_mock_result results[] = {
+        {.credentials = creds1},
+        {.error_code = AWS_AUTH_SSO_TOKEN_EXPIRED},
+    };
+    struct aws_credentials_provider *mock = aws_credentials_provider_new_mock(allocator, results, 2, NULL);
+    struct aws_credentials_provider *cache = s_new_refresh_cache(allocator, mock, true);
+
+    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
+
+    s_set_time_secs(3601);
+    ASSERT_SUCCESS(s_expect_error(cache, AWS_AUTH_SSO_TOKEN_EXPIRED));
+    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
+
+    s_release_cache_and_mock(cache, mock);
+    aws_credentials_release(creds1);
+    aws_auth_library_clean_up();
+    return AWS_OP_SUCCESS;
+}
+AWS_TEST_CASE(
+    refresh_cached_sso_token_expired_credentials_expired_test,
+    s_refresh_cached_sso_token_expired_credentials_expired_test);
+
+/* An expired SSO token on the first fetch is returned as an error */
+static int s_refresh_cached_sso_token_expired_initial_fetch_test(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    aws_auth_library_init(allocator);
+    s_shutdown_init();
+    s_set_time_secs(0);
+
+    struct get_credentials_mock_result results[] = {{.error_code = AWS_AUTH_SSO_TOKEN_EXPIRED}};
+    struct aws_credentials_provider *mock = aws_credentials_provider_new_mock(allocator, results, 1, NULL);
+    struct aws_credentials_provider *cache = s_new_refresh_cache(allocator, mock, true);
+
+    ASSERT_SUCCESS(s_expect_error(cache, AWS_AUTH_SSO_TOKEN_EXPIRED));
+    ASSERT_UINT_EQUALS(1, aws_credentials_provider_mock_get_call_count(mock));
+
+    s_release_cache_and_mock(cache, mock);
+    aws_auth_library_clean_up();
+    return AWS_OP_SUCCESS;
+}
+AWS_TEST_CASE(
+    refresh_cached_sso_token_expired_initial_fetch_test,
+    s_refresh_cached_sso_token_expired_initial_fetch_test);
 
 /* Invalidate with the cached access key makes the next call refresh */
 static int s_refresh_cached_invalidate_test(struct aws_allocator *allocator, void *ctx) {
@@ -718,7 +772,7 @@ AWS_TEST_CASE(
     refresh_cached_invalidate_same_credentials_returned_test,
     s_refresh_cached_invalidate_same_credentials_returned_test);
 
-/* Invalidate during a backoff does not bypass it */
+/* Invalidate during a backoff does not bypass it, but cuts a long one to 60-90 s */
 static int s_refresh_cached_invalidate_keeps_backoff_test(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
     aws_auth_library_init(allocator);
@@ -746,8 +800,12 @@ static int s_refresh_cached_invalidate_keeps_backoff_test(struct aws_allocator *
     ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
     ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
 
-    /* Past the backoff upper bound of 449.5 s, the mandatory path refreshes */
-    s_set_time_secs(2701 + 450);
+    /* The backoff of up to 449.5 s still holds, but ends at most 90 s after the invalidate */
+    s_set_time_secs(2760);
+    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
+    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
+
+    s_set_time_secs(2702 + 91);
     ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_2));
     ASSERT_UINT_EQUALS(3, aws_credentials_provider_mock_get_call_count(mock));
 
@@ -841,6 +899,70 @@ static int s_refresh_cached_advisory_concurrency_test(struct aws_allocator *allo
     return AWS_OP_SUCCESS;
 }
 AWS_TEST_CASE(refresh_cached_advisory_concurrency_test, s_refresh_cached_advisory_concurrency_test);
+
+/* Invalidate during a refresh in flight makes a refresh that returns the rejected key fail with a 60-90 s backoff */
+static int s_refresh_cached_invalidate_during_refresh_test(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+    aws_auth_library_init(allocator);
+    s_shutdown_init();
+    s_set_time_secs(0);
+
+    struct aws_event_loop_group *elg = aws_event_loop_group_new_default(allocator, 1, NULL);
+    struct aws_credentials *creds1 = s_new_credentials(allocator, s_access_key_1, 3600);
+    struct aws_credentials *creds1_again = s_new_credentials(allocator, s_access_key_1, 3600);
+    struct aws_credentials *creds2 = s_new_credentials(allocator, s_access_key_2, 7200);
+    struct get_credentials_mock_result results[] = {
+        {.credentials = creds1},
+        {.credentials = creds1_again},
+        {.credentials = creds2},
+    };
+    struct aws_credentials_provider *mock = aws_credentials_provider_new_mock_async(allocator, results, 3, elg, NULL);
+    struct aws_credentials_provider *cache = s_new_refresh_cache(allocator, mock, true);
+
+    struct aws_get_credentials_test_callback_result result;
+    aws_get_credentials_test_callback_result_init(&result, 1);
+    ASSERT_SUCCESS(aws_credentials_provider_get_credentials(cache, aws_test_get_credentials_async_callback, &result));
+    aws_credentials_provider_mock_async_fire_callbacks(mock);
+    aws_wait_on_credentials_callback(&result);
+    aws_get_credentials_test_callback_result_clean_up(&result);
+
+    /* The advisory refresh is in flight when the rejection arrives */
+    s_set_time_secs(2701);
+    aws_get_credentials_test_callback_result_init(&result, 1);
+    ASSERT_SUCCESS(aws_credentials_provider_get_credentials(cache, aws_test_get_credentials_async_callback, &result));
+    ASSERT_INT_EQUALS(0, s_callback_count(&result));
+    ASSERT_SUCCESS(aws_credentials_provider_invalidate(cache, creds1));
+
+    /* The refresh returns the rejected key, so the cached credentials are kept */
+    aws_credentials_provider_mock_async_fire_callbacks(mock);
+    aws_wait_on_credentials_callback(&result);
+    ASSERT_SUCCESS(s_check_access_key(result.credentials, s_access_key_1));
+    aws_get_credentials_test_callback_result_clean_up(&result);
+    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
+
+    /* The backoff is 60-90 s, because the rejection removed the remaining lifetime */
+    s_set_time_secs(2760);
+    ASSERT_SUCCESS(s_expect_credentials(cache, s_access_key_1));
+    ASSERT_UINT_EQUALS(2, aws_credentials_provider_mock_get_call_count(mock));
+
+    s_set_time_secs(2701 + 91);
+    aws_get_credentials_test_callback_result_init(&result, 1);
+    ASSERT_SUCCESS(aws_credentials_provider_get_credentials(cache, aws_test_get_credentials_async_callback, &result));
+    aws_credentials_provider_mock_async_fire_callbacks(mock);
+    aws_wait_on_credentials_callback(&result);
+    ASSERT_SUCCESS(s_check_access_key(result.credentials, s_access_key_2));
+    aws_get_credentials_test_callback_result_clean_up(&result);
+    ASSERT_UINT_EQUALS(3, aws_credentials_provider_mock_get_call_count(mock));
+
+    s_release_cache_and_mock(cache, mock);
+    aws_credentials_release(creds2);
+    aws_credentials_release(creds1_again);
+    aws_credentials_release(creds1);
+    aws_event_loop_group_release(elg);
+    aws_auth_library_clean_up();
+    return AWS_OP_SUCCESS;
+}
+AWS_TEST_CASE(refresh_cached_invalidate_during_refresh_test, s_refresh_cached_invalidate_during_refresh_test);
 
 /* In the mandatory window every request waits for the one refresh and gets its result */
 static int s_refresh_cached_mandatory_concurrency_test(struct aws_allocator *allocator, void *ctx) {

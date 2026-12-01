@@ -369,6 +369,10 @@ bool aws_credentials_provider_is_non_recoverable_error(int error_code) {
     }
 }
 
+bool aws_credentials_provider_is_recoverable_sso_token_expired(int error_code, bool cached_credentials_valid) {
+    return error_code == AWS_AUTH_SSO_TOKEN_EXPIRED && cached_credentials_valid;
+}
+
 struct aws_profile_collection *aws_load_profile_collection_from_config_file(
     struct aws_allocator *allocator,
     struct aws_byte_cursor config_file_name_override) {
