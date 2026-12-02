@@ -672,7 +672,7 @@ static void s_client_on_token_response(struct imds_user_data *user_data) {
         struct aws_byte_cursor cursor = aws_byte_cursor_from_buf(&(user_data->current_result));
         aws_byte_cursor_trim_pred(&cursor, aws_char_is_space);
         aws_byte_buf_reset(&user_data->imds_token, true /*zero contents*/);
-        if (aws_byte_buf_append_and_update(&user_data->imds_token, &cursor)) {
+        if (aws_byte_buf_append_dynamic(&user_data->imds_token, &cursor)) {
             s_update_token_safely(user_data->client, NULL /*token*/, true /*token_required*/, 0 /*expire_timestamp*/);
             return;
         }
