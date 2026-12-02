@@ -8,6 +8,7 @@
 #include <aws/auth/credentials.h>
 #include <aws/http/connection_manager.h>
 #include <aws/http/request_response.h>
+#include <aws/io/retry_strategy.h>
 
 AWS_PUSH_SANE_WARNING_LEVEL
 
@@ -45,7 +46,7 @@ struct aws_credentials_provider_http_options {
 
     /*
      * Optional
-     * Retry strategy override. Leave null
+     * Retry strategy override. The provider acquires its own reference. Leave null
      * to use default retry strategy.
      */
     struct aws_retry_strategy *retry_strategy;
@@ -93,6 +94,8 @@ typedef void(finalize_credentials_fn)(struct aws_http_query_context *query_conte
 typedef void(clean_up_parameters_fn)(void *parameters);
 typedef void(create_request_data_fn)(struct aws_http_query_context *query_context);
 typedef void(reset_request_data_fn)(struct aws_http_query_context *query_context);
+typedef enum aws_retry_error_type(
+    compute_retry_error_type_fn)(struct aws_http_query_context *query_context, int error_code);
 
 /**
  * Implementation specific userdata for the http provider.
@@ -141,6 +144,13 @@ struct aws_http_credentials_provider_request_vtable {
      * implementation specific data that is destroyed each request.
      */
     reset_request_data_fn *reset_request_data_fn;
+
+    /*
+     * Optional.
+     * Classifies a failed attempt for the retry strategy, using the status code and payload in the query context.
+     * Leave null to classify by status code alone.
+     */
+    compute_retry_error_type_fn *compute_retry_error_type_fn;
 };
 
 AWS_EXTERN_C_BEGIN

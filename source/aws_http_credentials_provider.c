@@ -42,6 +42,7 @@ static void s_http_query_context_reset_request_specific_data(struct aws_http_que
     }
     http_query_context->status_code = 0;
     http_query_context->error_code = 0;
+    aws_byte_buf_reset(&http_query_context->payload, true /*zero out*/);
     aws_byte_buf_clean_up(&http_query_context->path_and_query);
 }
 
@@ -107,8 +108,12 @@ static void s_on_stream_complete_fn(struct aws_http_stream *stream, int error_co
      * finalize function.
      */
     if (error_code || http_query_context->status_code != AWS_HTTP_STATUS_CODE_200_OK) {
+        compute_retry_error_type_fn *compute_retry_error_type =
+            impl->user_data->request_vtable->compute_retry_error_type_fn;
         enum aws_retry_error_type error_type =
-            aws_credentials_provider_compute_retry_error_type(http_query_context->status_code, error_code);
+            compute_retry_error_type != NULL
+                ? compute_retry_error_type(http_query_context, error_code)
+                : aws_credentials_provider_compute_retry_error_type(http_query_context->status_code, error_code);
 
         /* don't retry client errors at all. */
         if (error_type != AWS_RETRY_ERROR_TYPE_CLIENT_ERROR) {
@@ -450,6 +455,7 @@ int aws_http_credentials_provider_init_base(
 
         impl->retry_strategy = aws_retry_strategy_new_standard(allocator, &retry_options);
     } else {
+        aws_retry_strategy_acquire(options->retry_strategy);
         impl->retry_strategy = options->retry_strategy;
     }
 
@@ -466,6 +472,5 @@ int aws_http_credentials_provider_init_base(
     return AWS_OP_SUCCESS;
 on_error:
     aws_tls_connection_options_clean_up(&tls_connection_options);
-    aws_mem_release(allocator, impl);
     return aws_last_error();
 }
