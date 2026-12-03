@@ -19,6 +19,7 @@
 #include <aws/io/channel_bootstrap.h>
 #include <aws/io/event_loop.h>
 #include <aws/io/logging.h>
+#include <aws/io/retry_strategy.h>
 #include <aws/io/socket.h>
 #include <aws/io/stream.h>
 #include <aws/io/tls_channel_handler.h>
@@ -26,8 +27,12 @@
 
 static struct aws_mock_sts_web_identity_tester {
     struct aws_tls_ctx *tls_ctx;
+    struct aws_event_loop_group *el_group;
+    struct aws_host_resolver *resolver;
+    struct aws_client_bootstrap *bootstrap;
 
     struct aws_byte_buf request_body;
+    struct aws_http_make_request_options request_options;
 
     struct aws_array_list response_data_callbacks;
     bool is_connection_acquire_successful;
@@ -140,8 +145,10 @@ static void s_invoke_mock_request_callbacks(
 
     headers[0].name = aws_byte_cursor_from_c_str("some-header");
     headers[0].value = aws_byte_cursor_from_c_str("value");
-    options->on_response_headers(
-        (struct aws_http_stream *)1, AWS_HTTP_HEADER_BLOCK_MAIN, headers, 1, options->user_data);
+    if (options->on_response_headers) {
+        options->on_response_headers(
+            (struct aws_http_stream *)1, AWS_HTTP_HEADER_BLOCK_MAIN, headers, 1, options->user_data);
+    }
 
     if (options->on_response_header_block_done) {
         options->on_response_header_block_done(
@@ -177,7 +184,7 @@ static struct aws_http_stream *s_aws_http_connection_make_request_mock(
     aws_byte_buf_clean_up(&s_tester.request_body);
     aws_byte_buf_init(&s_tester.request_body, allocator, 256);
     aws_input_stream_read(body_stream, &s_tester.request_body);
-    s_invoke_mock_request_callbacks(options, &s_tester.response_data_callbacks, s_tester.is_request_successful);
+    s_tester.request_options = *options;
 
     s_tester.attempts++;
     return (struct aws_http_stream *)1;
@@ -185,6 +192,8 @@ static struct aws_http_stream *s_aws_http_connection_make_request_mock(
 
 static int s_aws_http_stream_activate_mock(struct aws_http_stream *stream) {
     (void)stream;
+    s_invoke_mock_request_callbacks(
+        &s_tester.request_options, &s_tester.response_data_callbacks, s_tester.is_request_successful);
     return AWS_OP_SUCCESS;
 }
 
@@ -303,6 +312,23 @@ static int s_aws_sts_web_identity_tester_init(struct aws_allocator *allocator) {
     s_tester.tls_ctx = aws_tls_client_ctx_new(allocator, &tls_options);
     ASSERT_NOT_NULL(s_tester.tls_ctx);
 
+    s_tester.el_group = aws_event_loop_group_new_default(allocator, 1, NULL);
+    ASSERT_NOT_NULL(s_tester.el_group);
+
+    struct aws_host_resolver_default_options resolver_options = {
+        .el_group = s_tester.el_group,
+        .max_entries = 8,
+    };
+    s_tester.resolver = aws_host_resolver_new_default(allocator, &resolver_options);
+    ASSERT_NOT_NULL(s_tester.resolver);
+
+    struct aws_client_bootstrap_options bootstrap_options = {
+        .event_loop_group = s_tester.el_group,
+        .host_resolver = s_tester.resolver,
+    };
+    s_tester.bootstrap = aws_client_bootstrap_new(allocator, &bootstrap_options);
+    ASSERT_NOT_NULL(s_tester.bootstrap);
+
     if (aws_array_list_init_dynamic(&s_tester.response_data_callbacks, allocator, 10, sizeof(struct aws_byte_cursor))) {
         return AWS_OP_ERR;
     }
@@ -331,6 +357,9 @@ static int s_aws_sts_web_identity_tester_init(struct aws_allocator *allocator) {
 
 static void s_aws_sts_web_identity_tester_cleanup(void) {
     aws_tls_ctx_release(s_tester.tls_ctx);
+    aws_client_bootstrap_release(s_tester.bootstrap);
+    aws_host_resolver_release(s_tester.resolver);
+    aws_event_loop_group_release(s_tester.el_group);
     aws_array_list_clean_up(&s_tester.response_data_callbacks);
     aws_byte_buf_clean_up(&s_tester.request_body);
     aws_condition_variable_clean_up(&s_tester.signal);
@@ -380,7 +409,7 @@ static int s_credentials_provider_sts_web_identity_new_destroy_from_parameters(
     ASSERT_TRUE(aws_create_profile_file(token_file_path_str, s_sts_web_identity_token_contents) == AWS_OP_SUCCESS);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -429,7 +458,7 @@ static int s_credentials_provider_sts_web_identity_new_destroy_from_env(struct a
     aws_string_destroy(token_file_path_str);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -494,7 +523,7 @@ static int s_credentials_provider_sts_web_identity_new_destroy_from_config(struc
     aws_string_destroy(config_file_contents);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -542,7 +571,7 @@ static int s_credentials_provider_sts_web_identity_fail_with_empty_config_and_en
     s_aws_sts_web_identity_test_init_env_parameters(allocator, "", "", "", "");
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -592,7 +621,7 @@ static int s_credentials_provider_sts_web_identity_new_destroy_from_cached_confi
     aws_string_destroy(config_file_contents);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -658,7 +687,7 @@ static int s_credentials_provider_sts_web_identity_new_failed_without_env_and_co
     ASSERT_TRUE(aws_unset_environment_value(s_default_profile_env_variable_name) == AWS_OP_SUCCESS);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -771,7 +800,7 @@ static int s_credentials_provider_sts_web_identity_connect_failure(struct aws_al
     aws_string_destroy(token_file_path_str);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -823,7 +852,7 @@ static int s_credentials_provider_sts_web_identity_request_failure(struct aws_al
     aws_string_destroy(token_file_path_str);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -840,7 +869,7 @@ static int s_credentials_provider_sts_web_identity_request_failure(struct aws_al
     s_aws_wait_for_credentials_result();
 
     ASSERT_SUCCESS(s_verify_credentials(
-        true /*request made*/, false /*from config*/, false /*get creds*/, 1 /*expected attempts*/));
+        true /*request made*/, false /*from config*/, false /*get creds*/, 4 /*expected attempts*/));
 
     aws_credentials_provider_release(provider);
 
@@ -881,7 +910,7 @@ static int s_credentials_provider_sts_web_identity_bad_document_failure(struct a
     aws_array_list_push_back(&s_tester.response_data_callbacks, &bad_document_cursor);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -923,12 +952,14 @@ AWS_STATIC_STRING_FROM_LITERAL(
 
 AWS_STATIC_STRING_FROM_LITERAL(
     s_retryable_error_response_2,
+    "<ErrorResponse>"
     "<Error>"
     "<Code>InvalidIdentityToken</Code>"
     "<Message>XXX</Message>"
     "<Resource>YYY</Resource>"
     "<RequestId>4442587FB7D0A2F9</RequestId>"
-    "</Error>");
+    "</Error>"
+    "</ErrorResponse>");
 
 static int s_credentials_provider_sts_web_identity_test_retry_error1(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
@@ -953,7 +984,7 @@ static int s_credentials_provider_sts_web_identity_test_retry_error1(struct aws_
     aws_array_list_push_back(&s_tester.response_data_callbacks, &bad_document_cursor);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -970,7 +1001,7 @@ static int s_credentials_provider_sts_web_identity_test_retry_error1(struct aws_
     s_aws_wait_for_credentials_result();
 
     ASSERT_SUCCESS(s_verify_credentials(
-        true /*request made*/, false /*from config*/, false /*get creds*/, 3 /*expected attempts*/));
+        true /*request made*/, false /*from config*/, false /*get creds*/, 4 /*expected attempts*/));
 
     aws_credentials_provider_release(provider);
 
@@ -1007,7 +1038,7 @@ static int s_credentials_provider_sts_web_identity_test_retry_error2(struct aws_
     aws_array_list_push_back(&s_tester.response_data_callbacks, &bad_document_cursor);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -1024,7 +1055,7 @@ static int s_credentials_provider_sts_web_identity_test_retry_error2(struct aws_
     s_aws_wait_for_credentials_result();
 
     ASSERT_SUCCESS(s_verify_credentials(
-        true /*request made*/, false /*from config*/, false /*get creds*/, 3 /*expected attempts*/));
+        true /*request made*/, false /*from config*/, false /*get creds*/, 4 /*expected attempts*/));
 
     aws_credentials_provider_release(provider);
 
@@ -1037,6 +1068,73 @@ static int s_credentials_provider_sts_web_identity_test_retry_error2(struct aws_
 AWS_TEST_CASE(
     credentials_provider_sts_web_identity_test_retry_error2,
     s_credentials_provider_sts_web_identity_test_retry_error2);
+
+static int s_credentials_provider_sts_web_identity_test_retry_strategy(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    s_aws_sts_web_identity_tester_init(allocator);
+    s_tester.response_code = AWS_HTTP_STATUS_CODE_400_BAD_REQUEST;
+
+    s_aws_sts_web_identity_test_unset_env_parameters();
+
+    struct aws_string *token_file_path_str = aws_create_process_unique_file_name(allocator);
+    ASSERT_TRUE(token_file_path_str != NULL);
+    ASSERT_TRUE(aws_create_profile_file(token_file_path_str, s_sts_web_identity_token_contents) == AWS_OP_SUCCESS);
+
+    s_aws_sts_web_identity_test_init_env_parameters(
+        allocator,
+        "us-east-1",
+        "arn:aws:iam::1234567890:role/test-arn",
+        "9876543210",
+        aws_string_c_str(token_file_path_str));
+    aws_string_destroy(token_file_path_str);
+
+    struct aws_byte_cursor bad_document_cursor = aws_byte_cursor_from_string(s_retryable_error_response_1);
+    aws_array_list_push_back(&s_tester.response_data_callbacks, &bad_document_cursor);
+
+    struct aws_exponential_backoff_retry_options retry_options = {
+        .el_group = s_tester.el_group,
+        .max_retries = 1,
+        .backoff_scale_factor_ms = 1,
+        .jitter_mode = AWS_EXPONENTIAL_BACKOFF_JITTER_NONE,
+    };
+    struct aws_retry_strategy *retry_strategy = aws_retry_strategy_new_exponential_backoff(allocator, &retry_options);
+    ASSERT_NOT_NULL(retry_strategy);
+
+    struct aws_credentials_provider_sts_web_identity_options options = {
+        .bootstrap = s_tester.bootstrap,
+        .tls_ctx = s_tester.tls_ctx,
+        .function_table = &s_mock_function_table,
+        .shutdown_options =
+            {
+                .shutdown_callback = s_on_shutdown_complete,
+                .shutdown_user_data = NULL,
+            },
+        .retry_strategy = retry_strategy,
+    };
+
+    struct aws_credentials_provider *provider = aws_credentials_provider_new_sts_web_identity(allocator, &options);
+    aws_retry_strategy_release(retry_strategy);
+
+    aws_credentials_provider_get_credentials(provider, s_get_credentials_callback, NULL);
+
+    s_aws_wait_for_credentials_result();
+
+    ASSERT_SUCCESS(s_verify_credentials(
+        true /*request made*/, false /*from config*/, false /*get creds*/, 2 /*expected attempts*/));
+
+    aws_credentials_provider_release(provider);
+
+    s_aws_wait_for_provider_shutdown_callback();
+
+    s_aws_sts_web_identity_tester_cleanup();
+
+    return 0;
+}
+
+AWS_TEST_CASE(
+    credentials_provider_sts_web_identity_test_retry_strategy,
+    s_credentials_provider_sts_web_identity_test_retry_strategy);
 
 static int s_credentials_provider_sts_web_identity_basic_success_env(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
@@ -1061,7 +1159,7 @@ static int s_credentials_provider_sts_web_identity_basic_success_env(struct aws_
     aws_array_list_push_back(&s_tester.response_data_callbacks, &good_response_cursor);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -1131,7 +1229,7 @@ static int s_credentials_provider_sts_web_identity_basic_success_config(struct a
     aws_array_list_push_back(&s_tester.response_data_callbacks, &good_response_cursor);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -1222,7 +1320,7 @@ static int s_credentials_provider_sts_web_identity_success_multi_part_doc(struct
     aws_array_list_push_back(&s_tester.response_data_callbacks, &good_response_cursor3);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -1356,7 +1454,7 @@ static int s_credentials_provider_sts_web_identity_proxy_routing_enabled_test(
     aws_string_destroy(token_file_path_str);
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -1445,7 +1543,7 @@ static int s_credentials_provider_profile_with_web_identity_config(struct aws_al
     struct aws_credentials_provider_profile_options options = {
         .config_file_name_override = aws_byte_cursor_from_string(config_file_path_str),
         .profile_name_override = aws_byte_cursor_from_c_str("foo"),
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
@@ -1481,3 +1579,92 @@ static int s_credentials_provider_profile_with_web_identity_config(struct aws_al
 AWS_TEST_CASE(
     credentials_provider_profile_with_web_identity_config,
     s_credentials_provider_profile_with_web_identity_config);
+
+static int s_credentials_provider_profile_with_web_identity_config_retry_strategy(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    s_aws_sts_web_identity_tester_init(allocator);
+    s_tester.response_code = AWS_HTTP_STATUS_CODE_400_BAD_REQUEST;
+
+    s_aws_sts_web_identity_test_unset_env_parameters();
+
+    /* Create a real token file on disk */
+    struct aws_string *token_file_path_str = aws_create_process_unique_file_name(allocator);
+    ASSERT_TRUE(token_file_path_str != NULL);
+    ASSERT_TRUE(aws_create_profile_file(token_file_path_str, s_sts_web_identity_token_contents) == AWS_OP_SUCCESS);
+
+    /* Build config file content with the token file path */
+    struct aws_byte_buf content_buf;
+    struct aws_byte_buf existing_content =
+        aws_byte_buf_from_c_str(aws_string_c_str(s_sts_web_identity_config_file_contents));
+    aws_byte_buf_init_copy(&content_buf, allocator, &existing_content);
+    struct aws_byte_cursor cursor = aws_byte_cursor_from_string(token_file_path_str);
+    ASSERT_TRUE(aws_byte_buf_append_dynamic(&content_buf, &cursor) == AWS_OP_SUCCESS);
+    cursor = aws_byte_cursor_from_c_str("\n");
+    ASSERT_TRUE(aws_byte_buf_append_dynamic(&content_buf, &cursor) == AWS_OP_SUCCESS);
+
+    struct aws_string *config_file_contents = aws_string_new_from_array(allocator, content_buf.buffer, content_buf.len);
+    ASSERT_TRUE(config_file_contents != NULL);
+    aws_byte_buf_clean_up(&content_buf);
+
+    /* Write config file and set environment to point to it */
+    struct aws_string *config_file_path_str = aws_create_process_unique_file_name(allocator);
+    ASSERT_TRUE(config_file_path_str != NULL);
+    ASSERT_TRUE(aws_create_profile_file(config_file_path_str, config_file_contents) == AWS_OP_SUCCESS);
+    aws_string_destroy(config_file_contents);
+
+    struct aws_byte_cursor bad_document_cursor = aws_byte_cursor_from_string(s_retryable_error_response_1);
+    aws_array_list_push_back(&s_tester.response_data_callbacks, &bad_document_cursor);
+
+    struct aws_exponential_backoff_retry_options retry_options = {
+        .el_group = s_tester.el_group,
+        .max_retries = 1,
+        .backoff_scale_factor_ms = 1,
+        .jitter_mode = AWS_EXPONENTIAL_BACKOFF_JITTER_NONE,
+    };
+    struct aws_retry_strategy *retry_strategy = aws_retry_strategy_new_exponential_backoff(allocator, &retry_options);
+    ASSERT_NOT_NULL(retry_strategy);
+
+    struct aws_credentials_provider_profile_options options = {
+        .config_file_name_override = aws_byte_cursor_from_string(config_file_path_str),
+        .profile_name_override = aws_byte_cursor_from_c_str("foo"),
+        .bootstrap = s_tester.bootstrap,
+        .tls_ctx = s_tester.tls_ctx,
+        .function_table = &s_mock_function_table,
+        .shutdown_options =
+            {
+                .shutdown_callback = s_on_shutdown_complete,
+                .shutdown_user_data = NULL,
+            },
+        .retry_strategy = retry_strategy,
+    };
+
+    struct aws_credentials_provider *provider = aws_credentials_provider_new_profile(allocator, &options);
+    aws_retry_strategy_release(retry_strategy);
+
+    ASSERT_NOT_NULL(provider);
+
+    aws_credentials_provider_get_credentials(provider, s_get_credentials_callback, NULL);
+
+    s_aws_wait_for_credentials_result();
+
+    ASSERT_SUCCESS(s_verify_credentials(
+        true /*request made*/, true /*from config*/, false /*get creds*/, 2 /*expected attempts*/));
+
+    aws_credentials_provider_release(provider);
+
+    s_aws_wait_for_provider_shutdown_callback();
+
+    aws_file_delete(config_file_path_str);
+    aws_file_delete(token_file_path_str);
+    aws_string_destroy(config_file_path_str);
+    aws_string_destroy(token_file_path_str);
+    s_aws_sts_web_identity_tester_cleanup();
+
+    return 0;
+}
+AWS_TEST_CASE(
+    credentials_provider_profile_with_web_identity_config_retry_strategy,
+    s_credentials_provider_profile_with_web_identity_config_retry_strategy);

@@ -20,6 +20,7 @@ struct aws_auth_http_system_vtable;
 struct aws_credentials;
 struct aws_credentials_provider;
 struct aws_ecc_key_pair;
+struct aws_retry_strategy;
 struct aws_string;
 
 extern const uint16_t aws_sts_assume_role_default_duration_secs;
@@ -145,6 +146,14 @@ struct aws_credentials_provider_profile_options {
 
     /* Add proxy options for sts based provider */
     const struct proxy_env_var_settings *proxy_ev_settings;
+
+    /*
+     * (Optional)
+     * Retry strategy passed to the STS and STS web identity providers this provider creates. If not set, each of
+     * them uses its own default. The strategy must hand out retry tokens: with one that refuses them, such as the
+     * no-retry strategy, every request fails.
+     */
+    struct aws_retry_strategy *retry_strategy;
 };
 
 /**
@@ -510,6 +519,15 @@ struct aws_credentials_provider_sts_web_identity_options {
      * Override of token_file_path, if not set, it will be resolved from env or profile.
      */
     struct aws_byte_cursor token_file_path;
+
+    /*
+     * (Optional)
+     * Retry strategy for AssumeRoleWithWebIdentity requests. The provider acquires its own reference. If not set, a
+     * standard retry strategy is used. IDPCommunicationError and InvalidIdentityToken responses are handed to the
+     * strategy as retryable. The strategy must hand out retry tokens: with one that refuses them, such as the no-retry
+     * strategy, every request fails.
+     */
+    struct aws_retry_strategy *retry_strategy;
 };
 
 /*
@@ -642,6 +660,14 @@ struct aws_credentials_provider_sts_options {
     /* For mocking, leave NULL otherwise */
     struct aws_auth_http_system_vtable *function_table;
     aws_io_clock_fn *system_clock_fn;
+
+    /*
+     * (Optional)
+     * Retry strategy for AssumeRole requests. The provider acquires its own reference. If not set, a standard retry
+     * strategy is used. The strategy must hand out retry tokens: with one that refuses them, such as the no-retry
+     * strategy, every request fails.
+     */
+    struct aws_retry_strategy *retry_strategy;
 };
 
 /**

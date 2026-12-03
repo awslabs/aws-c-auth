@@ -10,6 +10,7 @@
 #include <aws/common/string.h>
 #include <aws/io/channel_bootstrap.h>
 #include <aws/io/event_loop.h>
+#include <aws/io/retry_strategy.h>
 #include <aws/io/stream.h>
 #include <aws/io/tls_channel_handler.h>
 
@@ -1142,6 +1143,69 @@ AWS_TEST_CASE(
     credentials_provider_sts_direct_config_service_fails,
     s_credentials_provider_sts_direct_config_service_fails_fn)
 
+static int s_credentials_provider_sts_direct_config_retry_strategy_fn(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    s_aws_sts_tester_init(allocator);
+
+    struct aws_credentials_provider_static_options static_options = {
+        .access_key_id = s_access_key_cur,
+        .secret_access_key = s_secret_key_cur,
+        .session_token = s_session_token_cur,
+    };
+    struct aws_credentials_provider *static_provider = aws_credentials_provider_new_static(allocator, &static_options);
+
+    struct aws_exponential_backoff_retry_options retry_options = {
+        .el_group = s_tester.el_group,
+        .max_retries = 1,
+        .backoff_scale_factor_ms = 1,
+        .jitter_mode = AWS_EXPONENTIAL_BACKOFF_JITTER_NONE,
+    };
+    struct aws_retry_strategy *retry_strategy = aws_retry_strategy_new_exponential_backoff(allocator, &retry_options);
+    ASSERT_NOT_NULL(retry_strategy);
+
+    struct aws_credentials_provider_sts_options options = {
+        .creds_provider = static_provider,
+        .bootstrap = s_tester.bootstrap,
+        .tls_ctx = s_tester.tls_ctx,
+        .role_arn = s_role_arn_cur,
+        .session_name = s_session_name_cur,
+        .duration_seconds = 0,
+        .function_table = &s_mock_function_table,
+        .system_clock_fn = mock_aws_get_system_time,
+        .retry_strategy = retry_strategy,
+    };
+
+    mock_aws_set_system_time(0);
+    s_tester.mock_response_code = 529;
+    int expected_num_requests = 2;
+    for (int i = 0; i < expected_num_requests; i++) {
+        aws_array_list_push_back(&s_tester.response_data_callbacks, &s_malformed_creds_doc);
+    }
+
+    struct aws_credentials_provider *sts_provider = aws_credentials_provider_new_sts(allocator, &options);
+    ASSERT_NOT_NULL(sts_provider);
+    aws_retry_strategy_release(retry_strategy);
+
+    aws_credentials_provider_get_credentials(sts_provider, s_get_credentials_callback, NULL);
+
+    s_aws_wait_for_credentials_result();
+
+    ASSERT_NULL(s_tester.credentials);
+    ASSERT_INT_EQUALS(expected_num_requests, s_tester.num_request);
+
+    aws_credentials_provider_release(sts_provider);
+    s_aws_wait_for_connection_manager_shutdown_callback();
+    aws_credentials_provider_release(static_provider);
+    ASSERT_SUCCESS(s_aws_sts_tester_cleanup());
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(
+    credentials_provider_sts_direct_config_retry_strategy,
+    s_credentials_provider_sts_direct_config_retry_strategy_fn)
+
 static const char *s_source_profile_config_file = "[default]\n"
                                                   "aws_access_key_id=BLAHBLAH\n"
                                                   "aws_secret_access_key=BLAHBLAHBLAH\n"
@@ -1559,6 +1623,81 @@ static int s_credentials_provider_sts_from_profile_config_with_chain_and_profile
 AWS_TEST_CASE(
     credentials_provider_sts_from_profile_config_with_chain_and_profile_creds,
     s_credentials_provider_sts_from_profile_config_with_chain_and_profile_creds_fn)
+
+static const char *s_retry_strategy_profile_config_file = "[default]\n"
+                                                          "aws_access_key_id=BLAHBLAH\n"
+                                                          "aws_secret_access_key=BLAHBLAHBLAH\n"
+                                                          "\n"
+                                                          "[roletest]\n"
+                                                          "role_arn=arn:aws:iam::67895:role/test_role\n"
+                                                          "source_profile=default\n"
+                                                          "role_session_name=test_session\n";
+
+static int s_credentials_provider_sts_from_profile_config_retry_strategy_fn(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    aws_unset_environment_value(s_default_profile_env_variable_name);
+    aws_unset_environment_value(s_default_config_path_env_variable_name);
+    aws_unset_environment_value(s_default_credentials_path_env_variable_name);
+
+    s_aws_sts_tester_init(allocator);
+    struct aws_string *config_contents = aws_string_new_from_c_str(allocator, s_retry_strategy_profile_config_file);
+
+    struct aws_string *config_file_str = aws_create_process_unique_file_name(allocator);
+    struct aws_string *creds_file_str = aws_create_process_unique_file_name(allocator);
+
+    ASSERT_SUCCESS(aws_create_profile_file(creds_file_str, config_contents));
+    aws_string_destroy(config_contents);
+
+    struct aws_exponential_backoff_retry_options retry_options = {
+        .el_group = s_tester.el_group,
+        .max_retries = 1,
+        .backoff_scale_factor_ms = 1,
+        .jitter_mode = AWS_EXPONENTIAL_BACKOFF_JITTER_NONE,
+    };
+    struct aws_retry_strategy *retry_strategy = aws_retry_strategy_new_exponential_backoff(allocator, &retry_options);
+    ASSERT_NOT_NULL(retry_strategy);
+
+    struct aws_credentials_provider_profile_options options = {
+        .config_file_name_override = aws_byte_cursor_from_string(config_file_str),
+        .credentials_file_name_override = aws_byte_cursor_from_string(creds_file_str),
+        .profile_name_override = aws_byte_cursor_from_c_str("roletest"),
+        .bootstrap = s_tester.bootstrap,
+        .function_table = &s_mock_function_table,
+        .retry_strategy = retry_strategy,
+    };
+
+    s_tester.mock_response_code = 529;
+    int expected_num_requests = 2;
+    for (int i = 0; i < expected_num_requests; i++) {
+        aws_array_list_push_back(&s_tester.response_data_callbacks, &s_malformed_creds_doc);
+    }
+
+    struct aws_credentials_provider *provider = aws_credentials_provider_new_profile(allocator, &options);
+    ASSERT_NOT_NULL(provider);
+    aws_retry_strategy_release(retry_strategy);
+
+    aws_string_destroy(config_file_str);
+    aws_string_destroy(creds_file_str);
+
+    aws_credentials_provider_get_credentials(provider, s_get_credentials_callback, NULL);
+
+    s_aws_wait_for_credentials_result();
+
+    ASSERT_NULL(s_tester.credentials);
+    ASSERT_INT_EQUALS(expected_num_requests, s_tester.num_request);
+
+    aws_credentials_provider_release(provider);
+    s_aws_wait_for_connection_manager_shutdown_callback();
+    ASSERT_SUCCESS(s_aws_sts_tester_cleanup());
+
+    return AWS_OP_SUCCESS;
+}
+AWS_TEST_CASE(
+    credentials_provider_sts_from_profile_config_retry_strategy,
+    s_credentials_provider_sts_from_profile_config_retry_strategy_fn)
 
 static const char *s_source_profile_chain_and_partial_profile_config_file =
     "[default]\n"
