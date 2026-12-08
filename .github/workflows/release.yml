@@ -7,6 +7,10 @@ on:
         description: 'Compute and summarize the bump/version but do not commit, tag, or publish anything.'
         required: false
         default: 'false'
+      rollup-changelog:
+        description: 'Roll the .changes/preview/ fragments up into CHANGELOG.md.'
+        required: false
+        default: 'true'
 
 concurrency:
   group: ${{ github.workflow }}
@@ -42,3 +46,4 @@ jobs:
         with:
           lib-name: ${{ env.PACKAGE_NAME }}
           dry-run: ${{ inputs.dry-run }}
+          rollup-changelog: ${{ inputs.rollup-changelog }}
