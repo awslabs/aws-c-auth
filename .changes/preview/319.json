@@ -1,0 +1,1 @@
+{"pr": 319, "type": "fix", "summary": "The default credentials provider chain now passes its proxy settings to the profile provider, so a profile that assumes a role sends its STS requests through the proxy."}
