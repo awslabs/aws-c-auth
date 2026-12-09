@@ -896,11 +896,8 @@ static struct aws_byte_cursor s_us_gov_region_prefix = AWS_BYTE_CUR_INIT_FROM_ST
  * The profile is only consulted when it has been loaded.
  */
 static bool s_resolve_use_fips_endpoint(struct aws_allocator *allocator, const struct aws_profile *profile) {
-    struct aws_string *value = NULL;
-    aws_get_environment_value(allocator, s_use_fips_endpoint_env, &value);
-    if (value == NULL || value->len == 0) {
-        aws_string_destroy(value);
-        value = NULL;
+    struct aws_string *value = aws_get_env_nonempty(allocator, aws_string_c_str(s_use_fips_endpoint_env));
+    if (value == NULL) {
         if (profile) {
             const struct aws_profile_property *property = aws_profile_get_property(profile, s_use_fips_endpoint_config);
             if (property) {
