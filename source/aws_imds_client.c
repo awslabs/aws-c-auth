@@ -190,8 +190,14 @@ static void s_aws_imds_client_destroy(struct aws_imds_client *client) {
     /* Clean up endpoint host if we allocated it */
     aws_string_destroy(client->endpoint_host);
 
-    client->function_table->aws_http_connection_manager_release(client->connection_manager);
-    /* freeing the client takes place in the shutdown callback below */
+    if (client->connection_manager) {
+        /* freeing the client takes place in the shutdown callback above */
+        client->function_table->aws_http_connection_manager_release(client->connection_manager);
+    } else {
+        /* no connection manager so no callback, clean up directly because we don't want to invoke the shutdown callback
+         * either */
+        aws_mem_release(client->allocator, client);
+    }
 }
 
 static void s_on_connection_manager_shutdown(void *user_data) {
@@ -666,7 +672,7 @@ static void s_client_on_token_response(struct imds_user_data *user_data) {
         struct aws_byte_cursor cursor = aws_byte_cursor_from_buf(&(user_data->current_result));
         aws_byte_cursor_trim_pred(&cursor, aws_char_is_space);
         aws_byte_buf_reset(&user_data->imds_token, true /*zero contents*/);
-        if (aws_byte_buf_append_and_update(&user_data->imds_token, &cursor)) {
+        if (aws_byte_buf_append_dynamic(&user_data->imds_token, &cursor)) {
             s_update_token_safely(user_data->client, NULL /*token*/, true /*token_required*/, 0 /*expire_timestamp*/);
             return;
         }

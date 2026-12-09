@@ -62,6 +62,8 @@ struct aws_mock_imds_tester {
     bool token_ttl_header_expected[IMDS_MAX_REQUESTS];
     bool token_header_exist[IMDS_MAX_REQUESTS];
     bool token_header_expected[IMDS_MAX_REQUESTS];
+    /* Token value that requests after the token request must carry. */
+    const char *expected_token;
     bool alternate_closed_connections;
 
     struct proxy_env_var_settings *proxy_config;
@@ -307,6 +309,7 @@ static int s_aws_imds_tester_init(struct aws_allocator *allocator) {
 
     /* default to everything successful */
     s_tester.is_connection_acquire_successful = true;
+    s_tester.expected_token = "A00XXF3H00ZZ==";
 
     s_tester.el_group = aws_event_loop_group_new_default(allocator, 1, NULL);
     struct aws_client_bootstrap_options bootstrap_options = {
@@ -474,7 +477,7 @@ static void s_validate_token_header(const struct aws_http_message *request) {
     int ret = aws_http_headers_get(headers, token_header, &token_value);
     if (ret == AWS_OP_SUCCESS) {
         s_tester.token_header_exist[s_tester.current_request] = true;
-        if (aws_byte_cursor_eq_c_str_ignore_case(&token_value, "A00XXF3H00ZZ==")) {
+        if (aws_byte_cursor_eq_c_str_ignore_case(&token_value, s_tester.expected_token)) {
             s_tester.token_header_expected[s_tester.current_request] = true;
         } else {
             s_tester.token_header_expected[s_tester.current_request] = false;
@@ -801,6 +804,70 @@ static int s_credentials_provider_imds_secure_success(struct aws_allocator *allo
 }
 
 AWS_TEST_CASE(credentials_provider_imds_secure_success, s_credentials_provider_imds_secure_success);
+
+/* EC2's tokens fit in 64 bytes, but other IMDS-compatible endpoints issue longer ones (IAM Roles Anywhere's
+ * aws_signing_helper serve issues 100). The client's token buffer starts at 64 bytes, so this checks that
+ * a 100-byte token is accepted and sent on the role and credentials requests. */
+AWS_STATIC_STRING_FROM_LITERAL(
+    s_test_long_imds_token,
+    "LongToken0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopq==");
+
+static int s_credentials_provider_imds_long_token_success(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    s_aws_imds_tester_init(allocator);
+    ASSERT_UINT_EQUALS(100, s_test_long_imds_token->len);
+    s_tester.expected_token = aws_string_c_str(s_test_long_imds_token);
+
+    struct aws_byte_cursor test_token_cursor = aws_byte_cursor_from_string(s_test_long_imds_token);
+    aws_array_list_push_back(&s_tester.response_data_callbacks[0], &test_token_cursor);
+
+    struct aws_byte_cursor test_role_cursor = aws_byte_cursor_from_string(s_test_role_response);
+    aws_array_list_push_back(&s_tester.response_data_callbacks[1], &test_role_cursor);
+
+    struct aws_byte_cursor good_response_cursor = aws_byte_cursor_from_string(s_good_response);
+    aws_array_list_push_back(&s_tester.response_data_callbacks[2], &good_response_cursor);
+
+    struct aws_credentials_provider_imds_options options = {
+        .bootstrap = s_tester.bootstrap,
+        .function_table = &s_mock_function_table,
+        .shutdown_options =
+            {
+                .shutdown_callback = s_on_shutdown_complete,
+                .shutdown_user_data = NULL,
+            },
+    };
+
+    struct aws_credentials_provider *provider = aws_credentials_provider_new_imds(allocator, &options);
+
+    aws_credentials_provider_get_credentials(provider, s_get_credentials_callback, NULL);
+
+    s_aws_wait_for_credentials_result();
+
+    ASSERT_TRUE(s_validate_uri_path_and_creds(3, true /*got creds*/) == 0);
+
+    ASSERT_TRUE(s_tester.token_header_exist[1]);
+    ASSERT_TRUE(s_tester.token_header_expected[1]);
+    ASSERT_TRUE(s_tester.token_header_exist[2]);
+    ASSERT_TRUE(s_tester.token_header_expected[2]);
+
+    ASSERT_SUCCESS(s_verify_credentials(s_tester.credentials));
+
+    aws_credentials_provider_release(provider);
+
+    s_aws_wait_for_provider_shutdown_callback();
+
+    /* Because we mock the http connection manager, we never get a callback back from it */
+    struct aws_credentials_provider_imds_impl *impl = provider->impl;
+    aws_mem_release(provider->allocator, impl->client);
+    aws_mem_release(provider->allocator, provider);
+
+    ASSERT_SUCCESS(s_aws_imds_tester_cleanup());
+
+    return 0;
+}
+
+AWS_TEST_CASE(credentials_provider_imds_long_token_success, s_credentials_provider_imds_long_token_success);
 
 static int s_credentials_provider_imds_connection_closed_success(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
