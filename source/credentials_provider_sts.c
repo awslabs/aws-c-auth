@@ -666,8 +666,8 @@ static int s_sts_get_creds(
             "(id=%p): failed to acquire retry token: %s",
             (void *)provider_user_data->provider,
             aws_error_debug_str(aws_last_error()));
-        callback(NULL, aws_last_error(), user_data);
-        s_clean_up_user_data(user_data);
+        aws_credentials_provider_release(provider_user_data->provider);
+        aws_mem_release(provider_user_data->allocator, provider_user_data);
         return AWS_OP_ERR;
     }
 
@@ -978,15 +978,20 @@ struct aws_credentials_provider *aws_credentials_provider_new_sts(
 
     provider->shutdown_options = options->shutdown_options;
 
-    struct aws_standard_retry_options retry_options = {
-        .backoff_retry_options =
-            {
-                .el_group = options->bootstrap->event_loop_group,
-                .max_retries = s_max_retries,
-            },
-    };
+    if (options->retry_strategy != NULL) {
+        aws_retry_strategy_acquire(options->retry_strategy);
+        impl->retry_strategy = options->retry_strategy;
+    } else {
+        struct aws_standard_retry_options retry_options = {
+            .backoff_retry_options =
+                {
+                    .el_group = options->bootstrap->event_loop_group,
+                    .max_retries = s_max_retries,
+                },
+        };
 
-    impl->retry_strategy = aws_retry_strategy_new_standard(allocator, &retry_options);
+        impl->retry_strategy = aws_retry_strategy_new_standard(allocator, &retry_options);
+    }
 
     if (!impl->retry_strategy) {
         AWS_LOGF_ERROR(
