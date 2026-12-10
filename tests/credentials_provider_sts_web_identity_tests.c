@@ -1246,7 +1246,7 @@ static int s_sts_web_identity_check_host(
     }
 
     struct aws_credentials_provider_sts_web_identity_options options = {
-        .bootstrap = NULL,
+        .bootstrap = s_tester.bootstrap,
         .tls_ctx = s_tester.tls_ctx,
         .function_table = &s_mock_function_table,
         .shutdown_options =
