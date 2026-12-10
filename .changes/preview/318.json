@@ -1,5 +1,0 @@
-{
-  "pr": 318,
-  "type": "fix",
-  "summary": "The STS web identity credentials provider honours `AWS_USE_FIPS_ENDPOINT` and the profile's `use_fips_endpoint`: when either is true it calls `sts-fips.<region>.<suffix>`. `us-gov-*` regions keep `sts.<region>.amazonaws.com`, and an `AWS_ENDPOINT_URL_STS` or `endpoint_url` override still takes precedence."
-}
