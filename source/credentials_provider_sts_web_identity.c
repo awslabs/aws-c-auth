@@ -5,24 +5,20 @@
 
 #include <aws/auth/credentials.h>
 
+#include <aws/auth/private/aws_http_credentials_provider.h>
 #include <aws/auth/private/aws_profile.h>
 #include <aws/auth/private/credentials_utils.h>
 #include <aws/common/clock.h>
 #include <aws/common/date_time.h>
 #include <aws/common/environment.h>
 #include <aws/common/string.h>
+#include <aws/common/uri.h>
 #include <aws/common/uuid.h>
 #include <aws/common/xml_parser.h>
-#include <aws/http/connection.h>
-#include <aws/http/connection_manager.h>
 #include <aws/http/request_response.h>
 #include <aws/http/status_code.h>
-#include <aws/io/file_utils.h>
 #include <aws/io/logging.h>
-#include <aws/io/socket.h>
 #include <aws/io/stream.h>
-#include <aws/io/tls_channel_handler.h>
-#include <aws/io/uri.h>
 #include <inttypes.h>
 
 #if defined(_MSC_VER)
@@ -30,139 +26,43 @@
 #    pragma warning(disable : 4232)
 #endif /* _MSC_VER */
 
-#define STS_WEB_IDENTITY_RESPONSE_SIZE_INITIAL 2048
-#define STS_WEB_IDENTITY_RESPONSE_SIZE_LIMIT 10000
-#define STS_WEB_IDENTITY_CONNECT_TIMEOUT_DEFAULT_IN_SECONDS 2
+#define STS_WEB_IDENTITY_MAX_CONNECTIONS 2
 #define STS_WEB_IDENTITY_CREDS_DEFAULT_DURATION_SECONDS 900
-#define STS_WEB_IDENTITY_MAX_ATTEMPTS 3
 
-static void s_on_connection_manager_shutdown(void *user_data);
 static int s_stswebid_error_xml_on_Error_child(struct aws_xml_node *, void *);
 static int s_stswebid_200_xml_on_AssumeRoleWithWebIdentityResponse_child(struct aws_xml_node *, void *);
 static int s_stswebid_200_xml_on_AssumeRoleWithWebIdentityResult_child(struct aws_xml_node *, void *);
 static int s_stswebid_200_xml_on_Credentials_child(struct aws_xml_node *, void *);
 static int s_stswebid_xml_on_AssumedRoleUser_child(struct aws_xml_node *, void *);
 
-struct aws_credentials_provider_sts_web_identity_impl {
-    struct aws_http_connection_manager *connection_manager;
-    const struct aws_auth_http_system_vtable *function_table;
-    struct aws_string *role_arn;
-    struct aws_string *role_session_name;
-    struct aws_string *token_file_path;
+struct sts_web_identity_parameters {
+    struct aws_allocator *allocator;
+    /* region is actually used to construct endpoint */
     struct aws_string *endpoint;
+    struct aws_byte_buf role_arn;
+    struct aws_byte_buf role_session_name;
+    struct aws_string *token_file_path;
 };
 
 /*
- * Tracking structure for each outstanding async query to an sts_web_identity provider
+ * Per-attempt request state, reset before each retry.
  */
-struct sts_web_identity_user_data {
-    /* immutable post-creation */
+struct sts_web_identity_request_data {
+    struct aws_byte_buf body;
+    struct aws_input_stream *body_stream;
+};
+
+/*
+ * Values parsed out of a successful AssumeRoleWithWebIdentity response.
+ */
+struct sts_web_identity_credentials_parse_data {
     struct aws_allocator *allocator;
-    struct aws_credentials_provider *sts_web_identity_provider;
-    aws_on_get_credentials_callback_fn *original_callback;
-    void *original_user_data;
-
-    /* mutable */
-    struct aws_http_connection *connection;
-    struct aws_http_message *request;
-    struct aws_byte_buf response;
-
     struct aws_string *access_key_id;
     struct aws_string *secret_access_key;
     struct aws_string *session_token;
     struct aws_string *account_id;
     uint64_t expiration_timepoint_in_seconds;
-
-    struct aws_byte_buf payload_buf;
-
-    int status_code;
-    int error_code;
-    int attempt_count;
 };
-
-static void s_user_data_reset_request_and_response(struct sts_web_identity_user_data *user_data) {
-    aws_byte_buf_reset(&user_data->response, true /*zero out*/);
-    aws_byte_buf_reset(&user_data->payload_buf, true /*zero out*/);
-    user_data->status_code = 0;
-    if (user_data->request) {
-        aws_input_stream_destroy(aws_http_message_get_body_stream(user_data->request));
-    }
-    aws_http_message_destroy(user_data->request);
-    user_data->request = NULL;
-
-    aws_string_destroy_secure(user_data->access_key_id);
-    user_data->access_key_id = NULL;
-
-    aws_string_destroy_secure(user_data->secret_access_key);
-    user_data->secret_access_key = NULL;
-
-    aws_string_destroy_secure(user_data->session_token);
-    user_data->session_token = NULL;
-
-    aws_string_destroy_secure(user_data->account_id);
-    user_data->account_id = NULL;
-}
-
-static void s_user_data_destroy(struct sts_web_identity_user_data *user_data) {
-    if (user_data == NULL) {
-        return;
-    }
-
-    struct aws_credentials_provider_sts_web_identity_impl *impl = user_data->sts_web_identity_provider->impl;
-
-    if (user_data->connection) {
-        impl->function_table->aws_http_connection_manager_release_connection(
-            impl->connection_manager, user_data->connection);
-    }
-    s_user_data_reset_request_and_response(user_data);
-    aws_byte_buf_clean_up(&user_data->response);
-
-    aws_string_destroy_secure(user_data->access_key_id);
-    aws_string_destroy_secure(user_data->secret_access_key);
-    aws_string_destroy_secure(user_data->session_token);
-
-    aws_byte_buf_clean_up(&user_data->payload_buf);
-
-    aws_credentials_provider_release(user_data->sts_web_identity_provider);
-    aws_mem_release(user_data->allocator, user_data);
-}
-
-static struct sts_web_identity_user_data *s_user_data_new(
-    struct aws_credentials_provider *sts_web_identity_provider,
-    aws_on_get_credentials_callback_fn callback,
-    void *user_data) {
-
-    struct sts_web_identity_user_data *wrapped_user_data =
-        aws_mem_calloc(sts_web_identity_provider->allocator, 1, sizeof(struct sts_web_identity_user_data));
-    if (wrapped_user_data == NULL) {
-        goto on_error;
-    }
-
-    wrapped_user_data->allocator = sts_web_identity_provider->allocator;
-    wrapped_user_data->sts_web_identity_provider = sts_web_identity_provider;
-    aws_credentials_provider_acquire(sts_web_identity_provider);
-    wrapped_user_data->original_user_data = user_data;
-    wrapped_user_data->original_callback = callback;
-
-    if (aws_byte_buf_init(
-            &wrapped_user_data->response,
-            sts_web_identity_provider->allocator,
-            STS_WEB_IDENTITY_RESPONSE_SIZE_INITIAL)) {
-        goto on_error;
-    }
-
-    if (aws_byte_buf_init(&wrapped_user_data->payload_buf, sts_web_identity_provider->allocator, 1024)) {
-        goto on_error;
-    }
-
-    return wrapped_user_data;
-
-on_error:
-
-    s_user_data_destroy(wrapped_user_data);
-
-    return NULL;
-}
 
 /*
  * In general, the STS_WEB_IDENTITY response document looks something like:
@@ -199,6 +99,9 @@ Error Response looks like:
 
 static int s_stswebid_error_xml_on_root(struct aws_xml_node *node, void *user_data) {
     struct aws_byte_cursor node_name = aws_xml_node_get_name(node);
+    if (aws_byte_cursor_eq_c_str_ignore_case(&node_name, "ErrorResponse")) {
+        return aws_xml_node_traverse(node, s_stswebid_error_xml_on_root, user_data);
+    }
     if (aws_byte_cursor_eq_c_str_ignore_case(&node_name, "Error")) {
         return aws_xml_node_traverse(node, s_stswebid_error_xml_on_Error_child, user_data);
     }
@@ -279,7 +182,7 @@ static int s_stswebid_200_xml_on_AssumeRoleWithWebIdentityResult_child(struct aw
 }
 
 static int s_stswebid_xml_on_AssumedRoleUser_child(struct aws_xml_node *node, void *user_data) {
-    struct sts_web_identity_user_data *query_user_data = user_data;
+    struct sts_web_identity_credentials_parse_data *parse_data = user_data;
     struct aws_byte_cursor node_name = aws_xml_node_get_name(node);
     struct aws_byte_cursor arn_cursor;
     AWS_ZERO_STRUCT(arn_cursor);
@@ -289,14 +192,14 @@ static int s_stswebid_xml_on_AssumedRoleUser_child(struct aws_xml_node *node, vo
             return AWS_OP_ERR;
         }
         struct aws_byte_cursor account_id = aws_parse_account_id_from_arn(arn_cursor);
-        query_user_data->account_id = aws_string_new_from_cursor(query_user_data->allocator, &account_id);
+        parse_data->account_id = aws_string_new_from_cursor(parse_data->allocator, &account_id);
     }
 
     return AWS_OP_SUCCESS;
 }
 
 static int s_stswebid_200_xml_on_Credentials_child(struct aws_xml_node *node, void *user_data) {
-    struct sts_web_identity_user_data *query_user_data = user_data;
+    struct sts_web_identity_credentials_parse_data *parse_data = user_data;
 
     struct aws_byte_cursor node_name = aws_xml_node_get_name(node);
     struct aws_byte_cursor credential_data;
@@ -306,21 +209,21 @@ static int s_stswebid_200_xml_on_Credentials_child(struct aws_xml_node *node, vo
         if (aws_xml_node_as_body(node, &credential_data)) {
             return AWS_OP_ERR;
         }
-        query_user_data->access_key_id = aws_string_new_from_cursor(query_user_data->allocator, &credential_data);
+        parse_data->access_key_id = aws_string_new_from_cursor(parse_data->allocator, &credential_data);
     }
 
     if (aws_byte_cursor_eq_c_str_ignore_case(&node_name, "SecretAccessKey")) {
         if (aws_xml_node_as_body(node, &credential_data)) {
             return AWS_OP_ERR;
         }
-        query_user_data->secret_access_key = aws_string_new_from_cursor(query_user_data->allocator, &credential_data);
+        parse_data->secret_access_key = aws_string_new_from_cursor(parse_data->allocator, &credential_data);
     }
 
     if (aws_byte_cursor_eq_c_str_ignore_case(&node_name, "SessionToken")) {
         if (aws_xml_node_as_body(node, &credential_data)) {
             return AWS_OP_ERR;
         }
-        query_user_data->session_token = aws_string_new_from_cursor(query_user_data->allocator, &credential_data);
+        parse_data->session_token = aws_string_new_from_cursor(parse_data->allocator, &credential_data);
     }
 
     /* As long as we parsed an usable expiration, use it, otherwise use
@@ -334,7 +237,7 @@ static int s_stswebid_200_xml_on_Credentials_child(struct aws_xml_node *node, vo
             struct aws_date_time expiration;
             if (aws_date_time_init_from_str_cursor(&expiration, &credential_data, AWS_DATE_FORMAT_ISO_8601) ==
                 AWS_OP_SUCCESS) {
-                query_user_data->expiration_timepoint_in_seconds = (uint64_t)aws_date_time_as_epoch_secs(&expiration);
+                parse_data->expiration_timepoint_in_seconds = (uint64_t)aws_date_time_as_epoch_secs(&expiration);
             } else {
                 AWS_LOGF_ERROR(
                     AWS_LS_AUTH_CREDENTIALS_PROVIDER,
@@ -349,10 +252,13 @@ static int s_stswebid_200_xml_on_Credentials_child(struct aws_xml_node *node, vo
 }
 
 static struct aws_credentials *s_parse_credentials_from_response(
-    struct sts_web_identity_user_data *query_user_data,
+    struct aws_allocator *allocator,
     struct aws_byte_buf *response) {
 
     struct aws_credentials *credentials = NULL;
+    struct sts_web_identity_credentials_parse_data parse_data = {
+        .allocator = allocator,
+    };
 
     if (!response || response->len == 0) {
         goto on_finish;
@@ -366,14 +272,14 @@ static struct aws_credentials *s_parse_credentials_from_response(
         goto on_finish;
     }
     uint64_t now_seconds = aws_timestamp_convert(now, AWS_TIMESTAMP_NANOS, AWS_TIMESTAMP_SECS, NULL);
-    query_user_data->expiration_timepoint_in_seconds = now_seconds + STS_WEB_IDENTITY_CREDS_DEFAULT_DURATION_SECONDS;
+    parse_data.expiration_timepoint_in_seconds = now_seconds + STS_WEB_IDENTITY_CREDS_DEFAULT_DURATION_SECONDS;
 
     struct aws_xml_parser_options options = {
         .doc = aws_byte_cursor_from_buf(response),
         .on_root_encountered = s_stswebid_200_xml_on_root,
-        .user_data = query_user_data,
+        .user_data = &parse_data,
     };
-    if (aws_xml_parse(query_user_data->allocator, &options)) {
+    if (aws_xml_parse(allocator, &options)) {
         AWS_LOGF_ERROR(
             AWS_LS_AUTH_CREDENTIALS_PROVIDER,
             "Failed to parse xml response for sts web identity with error: %s",
@@ -381,18 +287,18 @@ static struct aws_credentials *s_parse_credentials_from_response(
         goto on_finish;
     }
 
-    if (!query_user_data->access_key_id || !query_user_data->secret_access_key) {
+    if (!parse_data.access_key_id || !parse_data.secret_access_key) {
         AWS_LOGF_ERROR(AWS_LS_AUTH_CREDENTIALS_PROVIDER, "STS web identity not found in XML response.");
         goto on_finish;
     }
     struct aws_credentials_options creds_option = {
-        .access_key_id_cursor = aws_byte_cursor_from_string(query_user_data->access_key_id),
-        .secret_access_key_cursor = aws_byte_cursor_from_string(query_user_data->secret_access_key),
-        .session_token_cursor = aws_byte_cursor_from_string(query_user_data->session_token),
-        .account_id_cursor = aws_byte_cursor_from_string(query_user_data->account_id),
-        .expiration_timepoint_seconds = query_user_data->expiration_timepoint_in_seconds,
+        .access_key_id_cursor = aws_byte_cursor_from_string(parse_data.access_key_id),
+        .secret_access_key_cursor = aws_byte_cursor_from_string(parse_data.secret_access_key),
+        .session_token_cursor = aws_byte_cursor_from_string(parse_data.session_token),
+        .account_id_cursor = aws_byte_cursor_from_string(parse_data.account_id),
+        .expiration_timepoint_seconds = parse_data.expiration_timepoint_in_seconds,
     };
-    credentials = aws_credentials_new_with_options(query_user_data->allocator, &creds_option);
+    credentials = aws_credentials_new_with_options(allocator, &creds_option);
 
     if (credentials == NULL) {
         AWS_LOGF_ERROR(AWS_LS_AUTH_CREDENTIALS_PROVIDER, "Failed to create credentials for sts web identity");
@@ -400,149 +306,12 @@ static struct aws_credentials *s_parse_credentials_from_response(
     }
 
 on_finish:
-
-    if (credentials == NULL) {
-        /* Give a useful error (aws_last_error() might be AWS_ERROR_INVALID_ARGUMENT, which isn't too helpful) */
-        query_user_data->error_code = AWS_AUTH_CREDENTIALS_PROVIDER_STS_WEB_IDENTITY_SOURCE_FAILURE;
-    }
+    aws_string_destroy_secure(parse_data.access_key_id);
+    aws_string_destroy_secure(parse_data.secret_access_key);
+    aws_string_destroy_secure(parse_data.session_token);
+    aws_string_destroy_secure(parse_data.account_id);
 
     return credentials;
-}
-
-/*
- * No matter the result, this always gets called assuming that user_data is successfully allocated
- */
-static void s_finalize_get_credentials_query(struct sts_web_identity_user_data *user_data) {
-    /* Try to build credentials from whatever, if anything, was in the result */
-    struct aws_credentials *credentials = NULL;
-    if (user_data->status_code == AWS_HTTP_STATUS_CODE_200_OK) {
-        credentials = s_parse_credentials_from_response(user_data, &user_data->response);
-    }
-
-    if (credentials != NULL) {
-        AWS_LOGF_INFO(
-            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-            "(id=%p) STS_WEB_IDENTITY credentials provider successfully queried credentials",
-            (void *)user_data->sts_web_identity_provider);
-    } else {
-        AWS_LOGF_WARN(
-            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-            "(id=%p) STS_WEB_IDENTITY credentials provider failed to query credentials",
-            (void *)user_data->sts_web_identity_provider);
-
-        if (user_data->error_code == AWS_ERROR_SUCCESS) {
-            user_data->error_code = AWS_AUTH_CREDENTIALS_PROVIDER_STS_WEB_IDENTITY_SOURCE_FAILURE;
-        }
-    }
-
-    /* pass the credentials back */
-    user_data->original_callback(credentials, user_data->error_code, user_data->original_user_data);
-
-    /* clean up */
-    s_user_data_destroy(user_data);
-    aws_credentials_release(credentials);
-}
-
-static int s_on_incoming_body_fn(
-    struct aws_http_stream *stream,
-    const struct aws_byte_cursor *body,
-    void *wrapped_user_data) {
-
-    (void)stream;
-
-    struct sts_web_identity_user_data *user_data = wrapped_user_data;
-    struct aws_credentials_provider_sts_web_identity_impl *impl = user_data->sts_web_identity_provider->impl;
-
-    AWS_LOGF_TRACE(
-        AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-        "(id=%p) STS_WEB_IDENTITY credentials provider received %zu response bytes",
-        (void *)user_data->sts_web_identity_provider,
-        body->len);
-
-    if (body->len + user_data->response.len > STS_WEB_IDENTITY_RESPONSE_SIZE_LIMIT) {
-        impl->function_table->aws_http_connection_close(user_data->connection);
-        AWS_LOGF_ERROR(
-            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-            "(id=%p) STS_WEB_IDENTITY credentials provider query response exceeded maximum allowed length",
-            (void *)user_data->sts_web_identity_provider);
-
-        return aws_raise_error(AWS_ERROR_SHORT_BUFFER);
-    }
-
-    if (aws_byte_buf_append_dynamic(&user_data->response, body)) {
-        impl->function_table->aws_http_connection_close(user_data->connection);
-        AWS_LOGF_ERROR(
-            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-            "(id=%p) STS_WEB_IDENTITY credentials provider query error appending response: %s",
-            (void *)user_data->sts_web_identity_provider,
-            aws_error_str(aws_last_error()));
-
-        return AWS_OP_ERR;
-    }
-
-    return AWS_OP_SUCCESS;
-}
-
-static int s_on_incoming_headers_fn(
-    struct aws_http_stream *stream,
-    enum aws_http_header_block header_block,
-    const struct aws_http_header *header_array,
-    size_t num_headers,
-    void *wrapped_user_data) {
-
-    (void)header_array;
-    (void)num_headers;
-
-    if (header_block != AWS_HTTP_HEADER_BLOCK_MAIN) {
-        return AWS_OP_SUCCESS;
-    }
-
-    struct sts_web_identity_user_data *user_data = wrapped_user_data;
-    if (header_block == AWS_HTTP_HEADER_BLOCK_MAIN) {
-        if (user_data->status_code == 0) {
-            struct aws_credentials_provider_sts_web_identity_impl *impl = user_data->sts_web_identity_provider->impl;
-            if (impl->function_table->aws_http_stream_get_incoming_response_status(stream, &user_data->status_code)) {
-                AWS_LOGF_ERROR(
-                    AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-                    "(id=%p) STS_WEB_IDENTITY credentials provider failed to get http status code: %s",
-                    (void *)user_data->sts_web_identity_provider,
-                    aws_error_str(aws_last_error()));
-
-                return AWS_OP_ERR;
-            }
-            AWS_LOGF_DEBUG(
-                AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-                "(id=%p) STS_WEB_IDENTITY credentials provider query received http status code %d",
-                (void *)user_data->sts_web_identity_provider,
-                user_data->status_code);
-        }
-    }
-
-    return AWS_OP_SUCCESS;
-}
-
-static void s_query_credentials(struct sts_web_identity_user_data *user_data);
-
-static void s_on_stream_complete_fn(struct aws_http_stream *stream, int error_code, void *data) {
-    struct sts_web_identity_user_data *user_data = data;
-
-    struct aws_credentials_provider_sts_web_identity_impl *impl = user_data->sts_web_identity_provider->impl;
-    impl->function_table->aws_http_stream_release(stream);
-
-    /*
-     * On anything other than a 200, if we can retry the request based on
-     * error response, retry it, otherwise, call the finalize function.
-     */
-    if (user_data->status_code != AWS_HTTP_STATUS_CODE_200_OK || error_code != AWS_OP_SUCCESS) {
-        if (++user_data->attempt_count < STS_WEB_IDENTITY_MAX_ATTEMPTS && user_data->response.len) {
-            if (s_parse_retryable_error_from_response(user_data->allocator, &user_data->response)) {
-                s_query_credentials(user_data);
-                return;
-            }
-        }
-    }
-
-    s_finalize_get_credentials_query(user_data);
 }
 
 static struct aws_http_header s_content_type_header = {
@@ -572,260 +341,170 @@ static struct aws_http_header s_keep_alive_header = {
 static struct aws_byte_cursor s_content_length = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("content-length");
 static struct aws_byte_cursor s_path = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("/");
 
-static int s_make_sts_web_identity_http_query(
-    struct sts_web_identity_user_data *user_data,
-    struct aws_byte_cursor *body_cursor) {
-    AWS_FATAL_ASSERT(user_data->connection);
+/*
+ * Builds the request body:
+ * "Action=AssumeRoleWithWebIdentity"
+ * + "&Version=2011-06-15"
+ * + "&RoleSessionName=" + url_encode(role_session_name)
+ * + "&RoleArn=" + url_encode(role_arn)
+ * + "&WebIdentityToken=" + url_encode(token);
+ */
+static int s_build_request_body(
+    struct aws_allocator *allocator,
+    struct sts_web_identity_parameters *parameters,
+    struct aws_byte_buf *body) {
 
-    struct aws_http_stream *stream = NULL;
-    struct aws_input_stream *input_stream = NULL;
-    struct aws_http_message *request = aws_http_message_new_request(user_data->allocator);
-    if (request == NULL) {
+    struct aws_byte_buf token_buf;
+    AWS_ZERO_STRUCT(token_buf);
+    int result = AWS_OP_ERR;
+
+    struct aws_byte_cursor work_cursor =
+        aws_byte_cursor_from_c_str("Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=");
+    if (aws_byte_buf_append_dynamic(body, &work_cursor)) {
+        goto on_finish;
+    }
+
+    work_cursor = aws_byte_cursor_from_buf(&parameters->role_arn);
+    if (aws_byte_buf_append_encoding_uri_param(body, &work_cursor)) {
+        goto on_finish;
+    }
+
+    work_cursor = aws_byte_cursor_from_c_str("&RoleSessionName=");
+    if (aws_byte_buf_append_dynamic(body, &work_cursor)) {
+        goto on_finish;
+    }
+
+    work_cursor = aws_byte_cursor_from_buf(&parameters->role_session_name);
+    if (aws_byte_buf_append_encoding_uri_param(body, &work_cursor)) {
+        goto on_finish;
+    }
+
+    work_cursor = aws_byte_cursor_from_c_str("&WebIdentityToken=");
+    if (aws_byte_buf_append_dynamic(body, &work_cursor)) {
+        goto on_finish;
+    }
+
+    if (aws_byte_buf_init_from_file(&token_buf, allocator, aws_string_c_str(parameters->token_file_path))) {
+        goto on_finish;
+    }
+    work_cursor = aws_byte_cursor_from_buf(&token_buf);
+    if (aws_byte_buf_append_encoding_uri_param(body, &work_cursor)) {
+        goto on_finish;
+    }
+
+    result = AWS_OP_SUCCESS;
+
+on_finish:
+    aws_byte_buf_clean_up_secure(&token_buf);
+    return result;
+}
+
+static int s_stswebid_create_request_fn(struct aws_http_query_context *query_context, void *user_data) {
+    (void)user_data;
+
+    struct sts_web_identity_parameters *parameters = query_context->parameters;
+    struct sts_web_identity_request_data *request_data = query_context->request_data;
+    struct aws_http_message *request = query_context->request;
+
+    if (aws_byte_buf_init(&request_data->body, query_context->allocator, 1024) ||
+        s_build_request_body(query_context->allocator, parameters, &request_data->body)) {
+        AWS_LOGF_ERROR(
+            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
+            "(id=%p) STS_WEB_IDENTITY credentials provider failed to build the request body: %s",
+            (void *)query_context->provider,
+            aws_error_str(aws_last_error()));
         return AWS_OP_ERR;
     }
 
-    struct aws_credentials_provider_sts_web_identity_impl *impl = user_data->sts_web_identity_provider->impl;
-
     char content_length[21];
     AWS_ZERO_ARRAY(content_length);
-    snprintf(content_length, sizeof(content_length), "%" PRIu64, (uint64_t)body_cursor->len);
+    snprintf(content_length, sizeof(content_length), "%" PRIu64, (uint64_t)request_data->body.len);
 
     struct aws_http_header content_len_header = {
         .name = s_content_length,
         .value = aws_byte_cursor_from_c_str(content_length),
     };
 
-    if (aws_http_message_add_header(request, content_len_header)) {
-        goto on_error;
-    }
-
-    if (aws_http_message_add_header(request, s_content_type_header)) {
-        goto on_error;
-    }
-
     struct aws_http_header host_header = {
         .name = aws_byte_cursor_from_c_str("Host"),
-        .value = aws_byte_cursor_from_string(impl->endpoint),
+        .value = aws_byte_cursor_from_string(parameters->endpoint),
     };
 
-    if (aws_http_message_add_header(request, host_header)) {
-        goto on_error;
+    if (aws_http_message_add_header(request, content_len_header) ||
+        aws_http_message_add_header(request, s_content_type_header) ||
+        aws_http_message_add_header(request, host_header) ||
+        aws_http_message_add_header(request, s_api_version_header) ||
+        aws_http_message_add_header(request, s_accept_header) ||
+        aws_http_message_add_header(request, s_user_agent_header) ||
+        aws_http_message_add_header(request, s_keep_alive_header)) {
+        return AWS_OP_ERR;
     }
 
-    if (aws_http_message_add_header(request, s_api_version_header)) {
-        goto on_error;
+    struct aws_byte_cursor body_cursor = aws_byte_cursor_from_buf(&request_data->body);
+    request_data->body_stream = aws_input_stream_new_from_cursor(query_context->allocator, &body_cursor);
+    if (request_data->body_stream == NULL) {
+        return AWS_OP_ERR;
     }
+    aws_http_message_set_body_stream(request, request_data->body_stream);
 
-    if (aws_http_message_add_header(request, s_accept_header)) {
-        goto on_error;
-    }
-
-    if (aws_http_message_add_header(request, s_user_agent_header)) {
-        goto on_error;
-    }
-
-    if (aws_http_message_add_header(request, s_keep_alive_header)) {
-        goto on_error;
-    }
-
-    input_stream = aws_input_stream_new_from_cursor(user_data->allocator, body_cursor);
-    if (!input_stream) {
-        goto on_error;
-    }
-
-    aws_http_message_set_body_stream(request, input_stream);
-
-    if (aws_http_message_set_request_path(request, s_path)) {
-        goto on_error;
-    }
-
-    if (aws_http_message_set_request_method(request, aws_http_method_post)) {
-        goto on_error;
-    }
-
-    user_data->request = request;
-
-    struct aws_http_make_request_options request_options = {
-        .self_size = sizeof(request_options),
-        .on_response_headers = s_on_incoming_headers_fn,
-        .on_response_header_block_done = NULL,
-        .on_response_body = s_on_incoming_body_fn,
-        .on_complete = s_on_stream_complete_fn,
-        .user_data = user_data,
-        .request = request,
-    };
-
-    stream = impl->function_table->aws_http_connection_make_request(user_data->connection, &request_options);
-
-    if (!stream) {
-        goto on_error;
-    }
-
-    if (impl->function_table->aws_http_stream_activate(stream)) {
-        goto on_error;
+    if (aws_http_message_set_request_path(request, s_path) ||
+        aws_http_message_set_request_method(request, aws_http_method_post)) {
+        return AWS_OP_ERR;
     }
 
     return AWS_OP_SUCCESS;
-
-on_error:
-    impl->function_table->aws_http_stream_release(stream);
-    aws_input_stream_destroy(input_stream);
-    aws_http_message_destroy(request);
-    user_data->request = NULL;
-    return AWS_OP_ERR;
 }
 
-static void s_query_credentials(struct sts_web_identity_user_data *user_data) {
-    AWS_FATAL_ASSERT(user_data->connection);
-
-    struct aws_credentials_provider_sts_web_identity_impl *impl = user_data->sts_web_identity_provider->impl;
-
-    /* "Clear" the result */
-    s_user_data_reset_request_and_response(user_data);
-
-    /*
-     * Calculate body message:
-     * "Action=AssumeRoleWithWebIdentity"
-     * + "&Version=2011-06-15"
-     * + "&RoleSessionName=" + url_encode(role_session_name)
-     * + "&RoleArn=" + url_encode(role_arn)
-     * + "&WebIdentityToken=" + url_encode(token);
-     */
-    struct aws_byte_buf token_buf;
-    bool success = false;
-
-    AWS_ZERO_STRUCT(token_buf);
-
-    struct aws_byte_cursor work_cursor =
-        aws_byte_cursor_from_c_str("Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=");
-    if (aws_byte_buf_append_dynamic(&user_data->payload_buf, &work_cursor)) {
-        goto on_finish;
+static void s_stswebid_finalize_credentials_fn(struct aws_http_query_context *query_context) {
+    struct aws_credentials *credentials = NULL;
+    if (query_context->error_code == AWS_ERROR_SUCCESS && query_context->status_code == AWS_HTTP_STATUS_CODE_200_OK) {
+        credentials = s_parse_credentials_from_response(query_context->allocator, &query_context->payload);
     }
 
-    work_cursor = aws_byte_cursor_from_string(impl->role_arn);
-    if (aws_byte_buf_append_encoding_uri_param(&user_data->payload_buf, &work_cursor)) {
-        goto on_finish;
-    }
-
-    work_cursor = aws_byte_cursor_from_c_str("&RoleSessionName=");
-    if (aws_byte_buf_append_dynamic(&user_data->payload_buf, &work_cursor)) {
-        goto on_finish;
-    }
-
-    work_cursor = aws_byte_cursor_from_string(impl->role_session_name);
-    if (aws_byte_buf_append_encoding_uri_param(&user_data->payload_buf, &work_cursor)) {
-        goto on_finish;
-    }
-
-    work_cursor = aws_byte_cursor_from_c_str("&WebIdentityToken=");
-    if (aws_byte_buf_append_dynamic(&user_data->payload_buf, &work_cursor)) {
-        goto on_finish;
-    }
-
-    if (aws_byte_buf_init_from_file(&token_buf, user_data->allocator, aws_string_c_str(impl->token_file_path))) {
-        goto on_finish;
-    }
-    work_cursor = aws_byte_cursor_from_buf(&token_buf);
-    if (aws_byte_buf_append_encoding_uri_param(&user_data->payload_buf, &work_cursor)) {
-        goto on_finish;
-    }
-    struct aws_byte_cursor body_cursor = aws_byte_cursor_from_buf(&user_data->payload_buf);
-
-    if (s_make_sts_web_identity_http_query(user_data, &body_cursor) == AWS_OP_ERR) {
-        goto on_finish;
-    }
-    success = true;
-
-on_finish:
-    aws_byte_buf_clean_up(&token_buf);
-    if (!success) {
-        s_finalize_get_credentials_query(user_data);
-    }
-}
-
-static void s_on_acquire_connection(struct aws_http_connection *connection, int error_code, void *data) {
-    struct sts_web_identity_user_data *user_data = data;
-
-    if (connection == NULL) {
+    int error_code = AWS_ERROR_SUCCESS;
+    if (credentials != NULL) {
+        AWS_LOGF_INFO(
+            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
+            "(id=%p) STS_WEB_IDENTITY credentials provider successfully queried credentials",
+            (void *)query_context->provider);
+    } else {
         AWS_LOGF_WARN(
             AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-            "id=%p: STS_WEB_IDENTITY provider failed to acquire a connection, error code %d(%s)",
-            (void *)user_data->sts_web_identity_provider,
-            error_code,
-            aws_error_str(error_code));
+            "(id=%p) STS_WEB_IDENTITY credentials provider failed to query credentials: %s",
+            (void *)query_context->provider,
+            aws_error_str(query_context->error_code));
+        error_code = AWS_AUTH_CREDENTIALS_PROVIDER_STS_WEB_IDENTITY_SOURCE_FAILURE;
+    }
 
-        s_finalize_get_credentials_query(user_data);
+    query_context->original_callback(credentials, error_code, query_context->original_user_data);
+    aws_credentials_release(credentials);
+}
+
+static enum aws_retry_error_type s_stswebid_compute_retry_error_type(
+    struct aws_http_query_context *query_context,
+    int error_code) {
+
+    if (query_context->payload.len > 0 &&
+        s_parse_retryable_error_from_response(query_context->allocator, &query_context->payload)) {
+        return AWS_RETRY_ERROR_TYPE_TRANSIENT;
+    }
+
+    return aws_credentials_provider_compute_retry_error_type(query_context->status_code, error_code);
+}
+
+static void s_stswebid_create_request_data_fn(struct aws_http_query_context *query_context) {
+    query_context->request_data =
+        aws_mem_calloc(query_context->allocator, 1, sizeof(struct sts_web_identity_request_data));
+}
+
+static void s_stswebid_reset_request_data_fn(struct aws_http_query_context *query_context) {
+    struct sts_web_identity_request_data *request_data = query_context->request_data;
+    if (request_data == NULL) {
         return;
     }
 
-    user_data->connection = connection;
-
-    s_query_credentials(user_data);
-}
-
-static int s_credentials_provider_sts_web_identity_get_credentials_async(
-    struct aws_credentials_provider *provider,
-    aws_on_get_credentials_callback_fn callback,
-    void *user_data) {
-
-    struct aws_credentials_provider_sts_web_identity_impl *impl = provider->impl;
-
-    AWS_LOGF_DEBUG(
-        AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-        "id=%p: STS_WEB_IDENTITY provider trying to load credentials",
-        (void *)provider);
-
-    struct sts_web_identity_user_data *wrapped_user_data = s_user_data_new(provider, callback, user_data);
-    if (wrapped_user_data == NULL) {
-        goto error;
-    }
-
-    impl->function_table->aws_http_connection_manager_acquire_connection(
-        impl->connection_manager, s_on_acquire_connection, wrapped_user_data);
-
-    return AWS_OP_SUCCESS;
-
-error:
-    s_user_data_destroy(wrapped_user_data);
-    return AWS_OP_ERR;
-}
-
-static void s_credentials_provider_sts_web_identity_destroy(struct aws_credentials_provider *provider) {
-    struct aws_credentials_provider_sts_web_identity_impl *impl = provider->impl;
-    if (impl == NULL) {
-        return;
-    }
-
-    aws_string_destroy(impl->role_arn);
-    aws_string_destroy(impl->role_session_name);
-    aws_string_destroy(impl->token_file_path);
-    aws_string_destroy(impl->endpoint);
-
-    /* aws_http_connection_manager_release will eventually leads to call of s_on_connection_manager_shutdown,
-     * which will do memory release for provider and impl. So We should be freeing impl
-     * related memory first, then call aws_http_connection_manager_release.
-     */
-    if (impl->connection_manager) {
-        impl->function_table->aws_http_connection_manager_release(impl->connection_manager);
-    } else {
-        /* If provider setup failed halfway through, connection_manager might not exist.
-         * In this case invoke shutdown completion callback directly to finish cleanup */
-        s_on_connection_manager_shutdown(provider);
-    }
-
-    /* freeing the provider takes place in the shutdown callback below */
-}
-
-static struct aws_credentials_provider_vtable s_aws_credentials_provider_sts_web_identity_vtable = {
-    .get_credentials = s_credentials_provider_sts_web_identity_get_credentials_async,
-    .destroy = s_credentials_provider_sts_web_identity_destroy,
-};
-
-static void s_on_connection_manager_shutdown(void *user_data) {
-    struct aws_credentials_provider *provider = user_data;
-
-    aws_credentials_provider_invoke_shutdown_callback(provider);
-    aws_mem_release(provider->allocator, provider);
+    request_data->body_stream = aws_input_stream_release(request_data->body_stream);
+    aws_byte_buf_clean_up_secure(&request_data->body);
 }
 
 AWS_STATIC_STRING_FROM_LITERAL(s_region_config, "region");
@@ -835,15 +514,8 @@ AWS_STATIC_STRING_FROM_LITERAL(s_role_session_name_config, "role_session_name");
 AWS_STATIC_STRING_FROM_LITERAL(s_role_session_name_env, "AWS_ROLE_SESSION_NAME");
 AWS_STATIC_STRING_FROM_LITERAL(s_token_file_path_config, "web_identity_token_file");
 AWS_STATIC_STRING_FROM_LITERAL(s_token_file_path_env, "AWS_WEB_IDENTITY_TOKEN_FILE");
-
-struct sts_web_identity_parameters {
-    struct aws_allocator *allocator;
-    /* region is actually used to construct endpoint */
-    struct aws_string *endpoint;
-    struct aws_byte_buf role_arn;
-    struct aws_byte_buf role_session_name;
-    struct aws_byte_buf token_file_path;
-};
+AWS_STATIC_STRING_FROM_LITERAL(s_use_fips_endpoint_config, "use_fips_endpoint");
+AWS_STATIC_STRING_FROM_LITERAL(s_use_fips_endpoint_env, "AWS_USE_FIPS_ENDPOINT");
 
 struct aws_profile_collection *s_load_profile(struct aws_allocator *allocator) {
 
@@ -884,7 +556,45 @@ on_error:
 }
 
 AWS_STATIC_STRING_FROM_LITERAL(s_sts_service_name, "sts");
+AWS_STATIC_STRING_FROM_LITERAL(s_sts_fips_service_name, "sts-fips");
 AWS_STATIC_STRING_FROM_LITERAL(s_sts_service_env_name, "STS");
+
+static struct aws_byte_cursor s_us_gov_region_prefix = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL("us-gov-");
+
+/*
+ * AWS_USE_FIPS_ENDPOINT wins over the profile's use_fips_endpoint, as in the other SDKs.
+ * The profile is only consulted when it has been loaded.
+ */
+static bool s_resolve_use_fips_endpoint(struct aws_allocator *allocator, const struct aws_profile *profile) {
+    struct aws_string *value = aws_get_env_nonempty(allocator, aws_string_c_str(s_use_fips_endpoint_env));
+    if (value == NULL) {
+        if (profile) {
+            const struct aws_profile_property *property = aws_profile_get_property(profile, s_use_fips_endpoint_config);
+            if (property) {
+                value = aws_string_new_from_string(allocator, aws_profile_property_get_value(property));
+            }
+        }
+    }
+
+    bool use_fips = value != NULL && aws_string_eq_c_str_ignore_case(value, "true");
+    aws_string_destroy(value);
+    return use_fips;
+}
+
+/*
+ * STS FIPS hosts are sts-fips.<region>.<suffix>. In the aws-us-gov partition the regular
+ * sts.<region>.amazonaws.com host is the FIPS endpoint, so keep the plain service name there.
+ */
+static const struct aws_string *s_sts_host_service_name(const struct aws_string *region, bool use_fips) {
+    if (!use_fips || region == NULL) {
+        return s_sts_service_name;
+    }
+    struct aws_byte_cursor region_cur = aws_byte_cursor_from_string(region);
+    if (aws_byte_cursor_starts_with(&region_cur, &s_us_gov_region_prefix)) {
+        return s_sts_service_name;
+    }
+    return s_sts_fips_service_name;
+}
 
 static int s_generate_uuid_to_buf(struct aws_allocator *allocator, struct aws_byte_buf *dst) {
 
@@ -955,14 +665,15 @@ static void s_check_or_get_with_profile_config(
     }
 }
 
-static void s_parameters_destroy(struct sts_web_identity_parameters *parameters) {
+static void s_parameters_destroy(void *parameters_ptr) {
+    struct sts_web_identity_parameters *parameters = parameters_ptr;
     if (!parameters) {
         return;
     }
     aws_string_destroy(parameters->endpoint);
     aws_byte_buf_clean_up(&parameters->role_arn);
     aws_byte_buf_clean_up(&parameters->role_session_name);
-    aws_byte_buf_clean_up(&parameters->token_file_path);
+    aws_string_destroy(parameters->token_file_path);
     aws_mem_release(parameters->allocator, parameters);
 }
 
@@ -1032,12 +743,12 @@ static struct sts_web_identity_parameters *s_parameters_new(
         }
     }
 
-    /* determine endpoint */
+    /* determine endpoint. An AWS_ENDPOINT_URL_STS / endpoint_url override still wins over FIPS. */
     if (aws_credentials_provider_construct_endpoint(
             allocator,
             &parameters->endpoint,
             region,
-            s_sts_service_name,
+            s_sts_host_service_name(region, s_resolve_use_fips_endpoint(allocator, profile)),
             s_sts_service_env_name,
             s_sts_service_name,
             config_profile,
@@ -1060,8 +771,7 @@ static struct sts_web_identity_parameters *s_parameters_new(
 
     /* determine token_file_path */
     if (!token_file_path || !token_file_path->len ||
-        aws_byte_buf_init_copy_from_cursor(
-            &parameters->token_file_path, allocator, aws_byte_cursor_from_string(token_file_path))) {
+        (parameters->token_file_path = aws_string_new_from_string(allocator, token_file_path)) == NULL) {
         AWS_LOGF_ERROR(
             AWS_LS_AUTH_CREDENTIALS_PROVIDER,
             "Failed to resolve token file path during sts web identity provider initialization.");
@@ -1097,6 +807,15 @@ on_finish:
     return parameters;
 }
 
+static struct aws_http_credentials_provider_request_vtable s_sts_web_identity_request_vtable = {
+    .create_request_fn = s_stswebid_create_request_fn,
+    .finalize_credentials_fn = s_stswebid_finalize_credentials_fn,
+    .clean_up_parameters_fn = s_parameters_destroy,
+    .create_request_data_fn = s_stswebid_create_request_data_fn,
+    .reset_request_data_fn = s_stswebid_reset_request_data_fn,
+    .compute_retry_error_type_fn = s_stswebid_compute_retry_error_type,
+};
+
 struct aws_credentials_provider *aws_credentials_provider_new_sts_web_identity(
     struct aws_allocator *allocator,
     const struct aws_credentials_provider_sts_web_identity_options *options) {
@@ -1106,109 +825,38 @@ struct aws_credentials_provider *aws_credentials_provider_new_sts_web_identity(
         return NULL;
     }
 
-    struct aws_tls_connection_options tls_connection_options;
-    AWS_ZERO_STRUCT(tls_connection_options);
-
     struct aws_credentials_provider *provider = NULL;
-    struct aws_credentials_provider_sts_web_identity_impl *impl = NULL;
+    struct aws_http_credentials_provider_user_data *web_identity_user_data = NULL;
 
     aws_mem_acquire_many(
         allocator,
         2,
         &provider,
         sizeof(struct aws_credentials_provider),
-        &impl,
-        sizeof(struct aws_credentials_provider_sts_web_identity_impl));
-
-    if (!provider) {
-        goto on_error;
-    }
+        &web_identity_user_data,
+        sizeof(struct aws_http_credentials_provider_user_data));
 
     AWS_ZERO_STRUCT(*provider);
-    AWS_ZERO_STRUCT(*impl);
+    AWS_ZERO_STRUCT(*web_identity_user_data);
 
-    aws_credentials_provider_init_base(provider, allocator, &s_aws_credentials_provider_sts_web_identity_vtable, impl);
+    struct aws_credentials_provider_http_options http_options;
+    AWS_ZERO_STRUCT(http_options);
+    http_options.shutdown_options = options->shutdown_options;
+    http_options.bootstrap = options->bootstrap;
+    http_options.tls_ctx = options->tls_ctx;
+    http_options.function_table = options->function_table;
+    http_options.endpoint = aws_byte_cursor_from_string(parameters->endpoint);
+    http_options.max_connections = STS_WEB_IDENTITY_MAX_CONNECTIONS;
+    http_options.proxy_ev_settings = options->proxy_ev_settings;
+    http_options.retry_strategy = options->retry_strategy;
 
-    if (!options->tls_ctx) {
-        AWS_LOGF_ERROR(
-            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-            "a TLS context must be provided to the STS web identity credentials provider");
-        aws_raise_error(AWS_ERROR_INVALID_ARGUMENT);
+    web_identity_user_data->parameters = parameters;
+    web_identity_user_data->request_vtable = &s_sts_web_identity_request_vtable;
+
+    if (aws_http_credentials_provider_init_base(allocator, provider, &http_options, web_identity_user_data)) {
+        aws_credentials_provider_destroy(provider);
         return NULL;
     }
 
-    aws_tls_connection_options_init_from_ctx(&tls_connection_options, options->tls_ctx);
-    struct aws_byte_cursor host = aws_byte_cursor_from_string(parameters->endpoint);
-    if (aws_tls_connection_options_set_server_name(&tls_connection_options, allocator, &host)) {
-        AWS_LOGF_ERROR(
-            AWS_LS_AUTH_CREDENTIALS_PROVIDER,
-            "(id=%p): failed to create a tls connection options with error %s",
-            (void *)provider,
-            aws_error_str(aws_last_error()));
-        goto on_error;
-    }
-
-    struct aws_socket_options socket_options;
-    AWS_ZERO_STRUCT(socket_options);
-    socket_options.type = AWS_SOCKET_STREAM;
-    socket_options.domain = AWS_SOCKET_IPV4;
-    socket_options.connect_timeout_ms = (uint32_t)aws_timestamp_convert(
-        STS_WEB_IDENTITY_CONNECT_TIMEOUT_DEFAULT_IN_SECONDS, AWS_TIMESTAMP_SECS, AWS_TIMESTAMP_MILLIS, NULL);
-
-    struct aws_http_connection_manager_options manager_options;
-    AWS_ZERO_STRUCT(manager_options);
-    manager_options.bootstrap = options->bootstrap;
-    manager_options.initial_window_size = STS_WEB_IDENTITY_RESPONSE_SIZE_LIMIT;
-    manager_options.socket_options = &socket_options;
-    manager_options.host = host;
-    manager_options.port = 443;
-    manager_options.max_connections = 2;
-    manager_options.shutdown_complete_callback = s_on_connection_manager_shutdown;
-    manager_options.shutdown_complete_user_data = provider;
-    manager_options.tls_connection_options = &tls_connection_options;
-    manager_options.proxy_ev_settings = options->proxy_ev_settings;
-
-    impl->function_table = options->function_table;
-    if (impl->function_table == NULL) {
-        impl->function_table = g_aws_credentials_provider_http_function_table;
-    }
-
-    impl->connection_manager = impl->function_table->aws_http_connection_manager_new(allocator, &manager_options);
-    if (impl->connection_manager == NULL) {
-        goto on_error;
-    }
-
-    impl->role_arn = aws_string_new_from_array(allocator, parameters->role_arn.buffer, parameters->role_arn.len);
-    if (impl->role_arn == NULL) {
-        goto on_error;
-    }
-
-    impl->role_session_name =
-        aws_string_new_from_array(allocator, parameters->role_session_name.buffer, parameters->role_session_name.len);
-    if (impl->role_session_name == NULL) {
-        goto on_error;
-    }
-
-    impl->token_file_path =
-        aws_string_new_from_array(allocator, parameters->token_file_path.buffer, parameters->token_file_path.len);
-    if (impl->token_file_path == NULL) {
-        goto on_error;
-    }
-
-    impl->endpoint = aws_string_new_from_string(allocator, parameters->endpoint);
-    if (impl->endpoint == NULL) {
-        goto on_error;
-    }
-
-    provider->shutdown_options = options->shutdown_options;
-    s_parameters_destroy(parameters);
-    aws_tls_connection_options_clean_up(&tls_connection_options);
     return provider;
-
-on_error:
-
-    aws_credentials_provider_destroy(provider);
-    s_parameters_destroy(parameters);
-    aws_tls_connection_options_clean_up(&tls_connection_options);
-    return NULL;
 }
