@@ -1,0 +1,5 @@
+{
+  "pr": 324,
+  "type": "feat",
+  "summary": "The STS web identity, STS and profile credentials providers accept a `retry_strategy`; the profile provider passes it on to the STS and web identity providers it creates. STS web identity now retries with the standard retry strategy by default: up to four attempts with backoff, covering 5xx, throttling and stream errors, instead of up to three immediate attempts."
+}
