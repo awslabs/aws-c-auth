@@ -347,6 +347,7 @@ static struct aws_credentials_provider *s_create_sts_based_provider(
         .duration_seconds = 0,
         .function_table = options->function_table,
         .proxy_ev_settings = options->proxy_ev_settings,
+        .retry_strategy = options->retry_strategy,
     };
 
     if (source_profile_property) {
@@ -365,6 +366,7 @@ static struct aws_credentials_provider *s_create_sts_based_provider(
             .tls_ctx = options->tls_ctx,
             .function_table = options->function_table,
             .proxy_ev_settings = options->proxy_ev_settings,
+            .retry_strategy = options->retry_strategy,
         };
         sts_options.creds_provider =
             s_credentials_provider_new_profile_internal(allocator, &profile_provider_options, source_profiles_table);
@@ -465,6 +467,7 @@ static struct aws_credentials_provider *s_create_sts_based_provider(
             .config_profile_collection_cached = merged_profiles,
             .profile_name_override = aws_byte_cursor_from_string(aws_profile_get_name(profile)),
             .shutdown_options = options->shutdown_options,
+            .retry_strategy = options->retry_strategy,
         };
         provider = aws_credentials_provider_new_sts_web_identity(allocator, &web_identity_options);
     }
