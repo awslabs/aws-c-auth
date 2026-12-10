@@ -1,5 +1,5 @@
 {
   "pr": 319,
   "type": "fix",
-  "summary": "The default credentials provider chain now passes its proxy settings to the profile provider, so a profile that assumes a role sends its STS requests through the proxy."
+  "summary": "The default credentials provider chain now passes its proxy settings to the profile provider, so a profile that assumes a role sends its STS requests through the proxy. `aws_credentials_provider_profile_options.proxy_ev_settings` is now a pointer to `const`: code that writes through it, or reads it into a non-const pointer, needs a `const` qualifier."
 }
