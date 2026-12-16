@@ -1,0 +1,5 @@
+{
+  "pr": 327,
+  "type": "fix",
+  "summary": "Retry credentials requests when the connection fails to open"
+}
