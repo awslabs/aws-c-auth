@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.2.1] — 2026-12-16
+
+### Fixes
+- Retry credentials requests when the connection fails to open.
+
 ## [1.2.0] — 2026-12-10
 
 ### Possible Breaking Changes
