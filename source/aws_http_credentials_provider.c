@@ -77,43 +77,29 @@ static struct aws_http_query_context *s_http_query_context_new(
     return http_query_context;
 }
 
+static void s_on_retry_ready(struct aws_retry_token *token, int error_code, void *user_data);
+
+static enum aws_retry_error_type s_compute_retry_error_type(struct aws_http_query_context *http_query_context) {
+    if (http_query_context->status_code == 0) {
+        return aws_http_error_code_is_retryable(http_query_context->error_code) ? AWS_RETRY_ERROR_TYPE_TRANSIENT
+                                                                                : AWS_RETRY_ERROR_TYPE_CLIENT_ERROR;
+    }
+
+    struct aws_credentials_provider_http_impl *impl = http_query_context->provider->impl;
+    compute_retry_error_type_fn *compute_retry_error_type =
+        impl->user_data->request_vtable->compute_retry_error_type_fn;
+    return compute_retry_error_type != NULL
+               ? compute_retry_error_type(http_query_context, http_query_context->error_code)
+               : aws_credentials_provider_compute_retry_error_type(
+                     http_query_context->status_code, http_query_context->error_code);
+}
+
 /*
  * No matter the result, this always gets called assuming that http_query_context is successfully allocated
  */
 static void s_finalize_get_credentials_query(struct aws_http_query_context *http_query_context) {
-    struct aws_credentials_provider_http_impl *impl = http_query_context->provider->impl;
-    impl->user_data->request_vtable->finalize_credentials_fn(http_query_context);
-
-    /* clean up */
-    s_http_query_context_destroy(http_query_context);
-}
-
-static void s_on_retry_ready(struct aws_retry_token *token, int error_code, void *user_data);
-
-static void s_on_stream_complete_fn(struct aws_http_stream *stream, int error_code, void *user_data) {
-    struct aws_http_query_context *http_query_context = user_data;
-
-    struct aws_credentials_provider_http_impl *impl = http_query_context->provider->impl;
-    impl->function_table->aws_http_stream_release(stream);
-
-    /* set error code */
-    http_query_context->error_code = error_code;
-    impl->function_table->aws_http_stream_get_incoming_response_status(stream, &http_query_context->status_code);
-    if (error_code == AWS_OP_SUCCESS && http_query_context->status_code != AWS_HTTP_STATUS_CODE_200_OK) {
-        http_query_context->error_code = AWS_AUTH_CREDENTIALS_PROVIDER_HTTP_STATUS_FAILURE;
-    }
-
-    /*
-     * If we can retry the request based on error response or http status code failure, retry it, otherwise, call the
-     * finalize function.
-     */
-    if (error_code || http_query_context->status_code != AWS_HTTP_STATUS_CODE_200_OK) {
-        compute_retry_error_type_fn *compute_retry_error_type =
-            impl->user_data->request_vtable->compute_retry_error_type_fn;
-        enum aws_retry_error_type error_type =
-            compute_retry_error_type != NULL
-                ? compute_retry_error_type(http_query_context, error_code)
-                : aws_credentials_provider_compute_retry_error_type(http_query_context->status_code, error_code);
+    if (http_query_context->retry_token != NULL && http_query_context->error_code != AWS_ERROR_SUCCESS) {
+        enum aws_retry_error_type error_type = s_compute_retry_error_type(http_query_context);
 
         /* don't retry client errors at all. */
         if (error_type != AWS_RETRY_ERROR_TYPE_CLIENT_ERROR) {
@@ -133,7 +119,29 @@ static void s_on_stream_complete_fn(struct aws_http_stream *stream, int error_co
                 aws_error_str(aws_last_error()));
             http_query_context->error_code = aws_last_error();
         }
-    } else {
+    }
+
+    struct aws_credentials_provider_http_impl *impl = http_query_context->provider->impl;
+    impl->user_data->request_vtable->finalize_credentials_fn(http_query_context);
+
+    /* clean up */
+    s_http_query_context_destroy(http_query_context);
+}
+
+static void s_on_stream_complete_fn(struct aws_http_stream *stream, int error_code, void *user_data) {
+    struct aws_http_query_context *http_query_context = user_data;
+
+    struct aws_credentials_provider_http_impl *impl = http_query_context->provider->impl;
+    impl->function_table->aws_http_stream_release(stream);
+
+    /* set error code */
+    http_query_context->error_code = error_code;
+    impl->function_table->aws_http_stream_get_incoming_response_status(stream, &http_query_context->status_code);
+    if (error_code == AWS_OP_SUCCESS && http_query_context->status_code != AWS_HTTP_STATUS_CODE_200_OK) {
+        http_query_context->error_code = AWS_AUTH_CREDENTIALS_PROVIDER_HTTP_STATUS_FAILURE;
+    }
+
+    if (http_query_context->error_code == AWS_ERROR_SUCCESS) {
         int result = aws_retry_token_record_success(http_query_context->retry_token);
         (void)result;
         AWS_ASSERT(result == AWS_ERROR_SUCCESS);
@@ -260,6 +268,9 @@ static void s_on_retry_ready(struct aws_retry_token *token, int error_code, void
 
     struct aws_credentials_provider_http_impl *impl = http_query_context->provider->impl;
 
+    /* clear the result from previous attempt */
+    s_http_query_context_reset_request_specific_data(http_query_context);
+
     if (error_code) {
         AWS_LOGF_ERROR(
             AWS_LS_AUTH_CREDENTIALS_PROVIDER,
@@ -270,9 +281,6 @@ static void s_on_retry_ready(struct aws_retry_token *token, int error_code, void
         s_finalize_get_credentials_query(http_query_context);
         return;
     }
-
-    /* clear the result from previous attempt */
-    s_http_query_context_reset_request_specific_data(http_query_context);
 
     impl->function_table->aws_http_connection_manager_acquire_connection(
         impl->connection_manager, s_on_acquire_connection, http_query_context);
